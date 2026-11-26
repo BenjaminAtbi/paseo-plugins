@@ -213,3 +213,59 @@ function nextOccurrence(
   }
   return new Date(at).toISOString();
 }
+
+// --------------------------------------------------------------------------- Codex
+
+/**
+ * Codex's usage-limit error (`UsageLimitReachedError`): "You've hit your usage limit." then, by
+ * plan, an upgrade or credits hint and "Try again at 3:15 PM." / "or try again at Nov 22nd, 2026
+ * 3:15 PM.". Paseo may put its own label before it ("Error: …"). Codex reports it as a failed turn,
+ * so it reaches the failure message or an error row, never the reply.
+ */
+const CODEX_LIMIT = new RegExp(
+  String.raw`^(?:[A-Za-z][\w ]{0,30}:\s*)?You${APOSTROPHE}ve hit your usage limit(?=[.\s,]|$)`,
+  "i",
+);
+
+/** Codex's notices for a sign-in that can no longer be renewed. A bare 401 is left alone: it can pass. */
+const CODEX_SIGNED_OUT =
+  /(?:access token could not be refreshed|refresh token (?:has expired|was already used|has been revoked|is invalid)|please (?:log out and )?sign in again|not logged in\b.*codex login)/i;
+
+export function detectCodexLimit(event: TurnEvent, now: Date = new Date()): LimitHit | null {
+  for (const text of notices(event)) {
+    const line = firstLine(text);
+    if (CODEX_LIMIT.test(line)) return { message: line, kind: "window", resetsAt: parseCodexReset(line, now) };
+  }
+  return null;
+}
+
+export function detectCodexSignOut(event: TurnEvent): string | null {
+  for (const text of notices(event)) if (CODEX_SIGNED_OUT.test(firstLine(text))) return firstLine(text);
+  return null;
+}
+
+/**
+ * "try again at 3:15 PM", "try again at Nov 22nd, 2026 3:15 PM" (the daemon's local time, as Codex
+ * runs on the same computer), or the older "try again in 2 days 3 hours 5 minutes".
+ */
+export function parseCodexReset(text: string, now: Date): string | null {
+  const at = text.match(
+    /try again at\s+(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:\d{4},?\s+)?)?(\d{1,2}):(\d{2})\s*([ap])\.?m\.?/i,
+  );
+  if (at) {
+    const [, monthName, dayText, hourText, minuteText, meridiem] = at;
+    const month = monthName ? MONTHS.indexOf(monthName.toLowerCase()) : -1;
+    return nextOccurrence(now, {
+      month: month >= 0 ? month : null,
+      day: month >= 0 && dayText ? Number(dayText) : null,
+      hour: to24(Number(hourText), meridiem ?? "a"),
+      minute: Number(minuteText),
+    });
+  }
+  const within = text.match(/try again in\s+((?:\d+\s*(?:days?|hours?|minutes?|seconds?)[\s,and]*)+)/i);
+  if (!within?.[1]) return null;
+  const sizes: Record<string, number> = { day: 86_400_000, hour: 3_600_000, minute: 60_000, second: 1_000 };
+  let ms = 0;
+  for (const [, amount, unit] of within[1].matchAll(/(\d+)\s*(day|hour|minute|second)s?/gi)) ms += Number(amount) * (sizes[unit.toLowerCase()] ?? 0);
+  return ms > 0 ? new Date(now.getTime() + ms).toISOString() : null;
+}

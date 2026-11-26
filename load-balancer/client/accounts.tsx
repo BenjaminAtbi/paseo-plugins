@@ -18,21 +18,24 @@ import {
   setDefaultAccountRpc,
   startLoginRpc,
   submitLoginCodeRpc,
+  PRODUCT_NAMES,
+  PRODUCTS,
   type AccountView,
   type LoginView,
+  type Product,
   type ReadingSource,
   type ReopenSummary,
 } from "../shared/accounts";
 import { DEFAULT_CONTINUE_PROMPT, routingSettings, type RoutingPreferences } from "../shared/settings";
 import { isShown, setShown, toneFor, type Meter } from "../shared/usage";
 import { formatPct, formatReset, useDisplaySettings, useLiveReadings, useUsageRows } from "./data";
+import { CLI_INDICATOR, ProductLogo } from "./logos";
 import { MeterBar } from "./meter";
 
 const QUERY_KEY = ["load-balancer", "accounts"];
 
-/** The orange of Claude's logo, marking Claude Code's own sign-in. */
-const CLAUDE_ORANGE = "#D97757";
-const CLAUDE_CODE_HINT = "Base Claude Code install is signed into this account";
+/** Who to say an account stays signed in with when it is removed here. */
+const PROVIDER: Record<Product, string> = { claude: "Anthropic", codex: "OpenAI" };
 
 /** "Weekly · Fable" reads as "Fable" in a card, where every window is the account's. */
 function windowName(label: string): string {
@@ -252,7 +255,8 @@ function AccountCard({
   const plan = account.plan ? account.plan.charAt(0).toUpperCase() + account.plan.slice(1) : null;
   const subtitle = [account.email !== account.label ? account.email : null, plan].filter(Boolean).join(" · ");
   const main = account.kind === "main";
-  const also = main ? "Claude Code's own sign-in (~/.claude). Sign it in or out with the claude command." : null;
+  const indicator = CLI_INDICATOR[account.product];
+  const also = main ? indicator.also : null;
   const act = (name: string, action: () => Promise<ReopenSummary | { ok: true }>, done?: string) => {
     setBusy(name);
     void action()
@@ -284,26 +288,29 @@ function AccountCard({
         padding: 16,
         borderRadius: 12,
         borderWidth: main ? 2 : 1,
-        borderColor: main ? CLAUDE_ORANGE : theme.colors.border,
+        borderColor: main ? indicator.color : theme.colors.border,
         backgroundColor: theme.colors.surface1,
       }}
     >
       <View style={{ gap: 2 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <View accessibilityLabel={PRODUCT_NAMES[account.product]}>
+            <ProductLogo product={account.product} theme={theme} size={16} />
+          </View>
           <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "600" }}>{account.label}</Text>
           {routing && account.isDefault ? <Badge theme={theme} label="Default" color={theme.colors.accent} /> : null}
           {!main && account.isCliLogin ? (
             <Badge
               theme={theme}
-              label="Claude Code"
-              color={CLAUDE_ORANGE}
+              label={indicator.label}
+              color={indicator.color}
               onHint={(shown) => setHint((current) => (shown === "toggle" ? !current : shown))}
             />
           ) : null}
           {routing ? <Badge theme={theme} label={`${account.agentCount} agent${account.agentCount === 1 ? "" : "s"}`} /> : null}
         </View>
         {subtitle ? <Text style={muted}>{subtitle}</Text> : null}
-        {hint ? <Text style={{ ...muted, color: theme.colors.foreground, marginTop: 4 }}>{CLAUDE_CODE_HINT}</Text> : null}
+        {hint ? <Text style={{ ...muted, color: theme.colors.foreground, marginTop: 4 }}>{indicator.hint}</Text> : null}
       </View>
       {!account.signedIn ? (
         <Text style={{ color: theme.colors.statusWarning }}>Signed out. Sign in again to keep tracking it.</Text>
@@ -386,11 +393,13 @@ function AccountCard({
 function SignInModal({
   theme,
   accountId,
+  product,
   logins,
   onClose,
 }: {
   theme: PluginTheme;
   accountId?: string;
+  product: Product;
   logins: LoginView[];
   onClose(): void;
 }) {
@@ -406,13 +415,16 @@ function SignInModal({
   const attempt = useRef(0);
   const closed = useRef(false);
 
-  const begin = useCallback(async () => {
+  const begin = useCallback(async (device = false) => {
     const mine = ++attempt.current;
     setStartError(null);
-    setLoginId(null);
+    setLoginId((previous) => {
+      if (previous) void cancel({ loginId: previous }).catch(() => undefined);
+      return null;
+    });
     setCode("");
     try {
-      const { id } = await start({ accountId });
+      const { id } = await start({ accountId, product, device });
       if (closed.current || mine !== attempt.current) {
         void cancel({ loginId: id }).catch(() => undefined);
         return;
@@ -422,7 +434,7 @@ function SignInModal({
     } catch (error) {
       if (!closed.current && mine === attempt.current) setStartError(describe(error));
     }
-  }, [start, cancel, accountId, invalidate]);
+  }, [start, cancel, accountId, product, invalidate]);
 
   useEffect(() => {
     if (attempt.current === 0) void begin();
@@ -467,6 +479,46 @@ function SignInModal({
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
         <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
         <Text style={muted}>{login?.step === "verifying" ? "Checking the account…" : "Preparing sign-in…"}</Text>
+      </View>
+    );
+  } else if (login.step === "waiting" && login.product === "codex") {
+    const link = login.codeUrl;
+    const openLink = () => link && void openExternalUrl(link).catch((error: unknown) => toast.error(describe(error)));
+    const copy = (value: string, what: string) =>
+      void copyText(value)
+        .then(() => toast.show(`${what} copied`, { variant: "success" }))
+        .catch(() => toast.error(`Couldn't copy the ${what.toLowerCase()}.`));
+    body = login.userCode ? (
+      <View style={{ gap: 14 }}>
+        <Text style={text}>Open the link below on any device, sign in to ChatGPT with the account to add, and enter this code:</Text>
+        <Text selectable style={{ color: theme.colors.foreground, fontSize: 24, fontWeight: "700", letterSpacing: 2, fontVariant: ["tabular-nums"] }}>
+          {login.userCode}
+        </Text>
+        <Row>
+          <Button theme={theme} label="Open sign-in page" primary disabled={!link} onPress={openLink} />
+          <Button theme={theme} label="Copy code" onPress={() => copy(login.userCode!, "Code")} />
+          <Button theme={theme} label="Copy link" disabled={!link} onPress={() => link && copy(link, "Link")} />
+        </Row>
+        <Text style={muted}>It finishes by itself once the page accepts the code.</Text>
+        <Row end>
+          <Button theme={theme} label="Cancel" onPress={close} />
+        </Row>
+      </View>
+    ) : (
+      <View style={{ gap: 14 }}>
+        <Text style={text}>
+          A ChatGPT sign-in page has opened in a browser on the host computer. Sign in there with the account to add and it finishes by
+          itself. The page answers to this computer only, so open the link here rather than on another device.
+        </Text>
+        <Row>
+          <Button theme={theme} label="Open sign-in page" primary disabled={!link} onPress={openLink} />
+          <Button theme={theme} label="Copy link" disabled={!link} onPress={() => link && copy(link, "Link")} />
+        </Row>
+        <Text style={muted}>Away from the host computer? Sign in with a one-time code instead (device-code sign-in must be on in ChatGPT's security settings).</Text>
+        <Row end>
+          <Button theme={theme} label="Cancel" onPress={close} />
+          <Button theme={theme} label="Use a code instead" onPress={() => void begin(true)} />
+        </Row>
       </View>
     );
   } else if (login.step === "waiting") {
@@ -530,7 +582,12 @@ function SignInModal({
   }
 
   return (
-    <Modal title={accountId ? "Sign in again" : "Add Claude account"} open onOpenChange={(open) => (open ? undefined : close())}>
+    <Modal
+      title={accountId ? "Sign in again" : `Add ${PRODUCT_NAMES[product]} account`}
+      icon={<ProductLogo product={product} theme={theme} size={18} />}
+      open
+      onOpenChange={(open) => (open ? undefined : close())}
+    >
       <Modal.Content>{body}</Modal.Content>
     </Modal>
   );
@@ -583,8 +640,8 @@ function RemoveModal({ theme, account, onClose }: { theme: PluginTheme; account:
     <Modal title="Remove account" open onOpenChange={(open) => (open ? undefined : onClose())}>
       <Modal.Content>
         <Text style={{ color: theme.colors.foreground }}>
-          Remove {account.label}? Its sign-in is deleted from this computer. It is not signed out on Anthropic's side, so
-          its other logins (other devices) keep working. Agents on it move to another account.
+          Remove {account.label}? Its sign-in is deleted from this computer. It is not signed out on {PROVIDER[account.product]}'s side,
+          so its other logins (other devices) keep working. Agents on it move to another {PRODUCT_NAMES[account.product]} account.
         </Text>
         {error ? <Text style={{ color: theme.colors.statusDanger }}>{error}</Text> : null}
         <Row end>
@@ -675,8 +732,8 @@ function RoutingSection({ theme, canReopen }: { theme: PluginTheme; canReopen: b
       {settings.saveError ? <Text style={{ color: theme.colors.statusDanger }}>{settings.saveError}</Text> : null}
       {toggle(
         "enabled",
-        "Choose the account for each Claude session",
-        "Opens each Claude session on the agent's account. Sessions change account when they next open.",
+        "Choose the account for each Claude and Codex session",
+        "Opens each session on the agent's account, among its own provider's accounts. Sessions change account when they next open.",
         false,
       )}
       {toggle("autoSwitch", "Switch accounts at a usage limit", "Moves an agent to the account with the most room when its account runs out or signs out.")}
@@ -707,7 +764,7 @@ function RoutingSection({ theme, canReopen }: { theme: PluginTheme; canReopen: b
         "Move open agents with the default",
         "Off, open agents stay on the account they run on and the new default is for what comes next.",
       )}
-      {toggle("showComposerPill", "Account button in the composer", "Shows and switches each Claude agent's account.")}
+      {toggle("showComposerPill", "Account button in the composer", "Shows accounts in every chat. With routing enabled, picking another provider opens a fork in a new tab.", false)}
       {values?.enabled && !canReopen ? (
         <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
           Paseo's command-line tool wasn't found, so agents change account the next time their session starts rather than at once.
@@ -720,7 +777,7 @@ function RoutingSection({ theme, canReopen }: { theme: PluginTheme; canReopen: b
 // --------------------------------------------------------------------------- page
 
 type Dialog =
-  | { kind: "sign-in"; accountId?: string }
+  | { kind: "sign-in"; product: Product; accountId?: string }
   | { kind: "rename"; account: AccountView }
   | { kind: "remove"; account: AccountView }
   | null;
@@ -742,11 +799,11 @@ export function AccountsScreen({ theme, layout }: PluginSurfaceProps) {
   const usage = useUsageRows();
   const display = useDisplaySettings();
 
-  // The sidebar's rows are named "Claude (<email>)"; a card's switches are that row's meters.
+  // The sidebar's rows are named "Claude (<email>)" and "Codex (<email>)"; a card's switches are that row's meters.
   function metersFor(account: AccountView): ReadonlyMap<string, { meter: Meter; shown: boolean }> | null {
     if (!usage.data || display.settings.status !== "ready" || !account.email) return null;
-    const email = account.email.toLowerCase();
-    const row = usage.data.rows.find((entry) => entry.title.toLowerCase() === `claude (${email})`);
+    const title = `${PRODUCT_NAMES[account.product]} (${account.email})`.toLowerCase();
+    const row = usage.data.rows.find((entry) => entry.title.toLowerCase() === title);
     if (!row) return null;
     return new Map(row.meters.map((meter) => [meter.key.slice(row.key.length + 1), { meter, shown: isShown(meter, display.values) }]));
   }
@@ -768,34 +825,45 @@ export function AccountsScreen({ theme, layout }: PluginSurfaceProps) {
       }}
     >
       <View style={{ gap: 6 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: 20, fontWeight: "700" }}>Claude accounts</Text>
+        <Text style={{ color: theme.colors.foreground, fontSize: 20, fontWeight: "700" }}>Accounts</Text>
         <Text style={muted}>
-          Accounts Load Balancer tracks. Usage comes from model responses, read by Load Balancer's Claude Code mod (or the
-          beta proxy), else from one shared poll that reads at most one account every two minutes.
+          Claude and Codex subscriptions Load Balancer tracks, each provider in its own section. Claude usage comes from model
+          responses, read by Load Balancer's Claude Code mod (or the beta proxy), else from a shared poll that reads at most one
+          account every two minutes; Codex usage from a poll of ChatGPT, at most one account a minute.
         </Text>
       </View>
-      <Row>
-        <Button theme={theme} label="Add account" primary onPress={() => setDialog({ kind: "sign-in" })} />
-      </Row>
       {accounts.isLoading ? <Text style={muted}>Loading accounts…</Text> : null}
       {accounts.error ? <Text style={{ color: theme.colors.statusDanger }}>{describe(accounts.error)}</Text> : null}
-      {data && data.accounts.length === 0 ? <Text style={muted}>No accounts yet.</Text> : null}
-      <View style={{ flexDirection: narrow ? "column" : "row", flexWrap: "wrap", gap: GAP }}>
-        {data?.accounts.map((account) => (
-          <AccountCard
-            key={account.id}
-            theme={theme}
-            account={account}
-            half={!narrow}
-            routing={data.routing.enabled}
-            meters={metersFor(account)}
-            onToggleMeter={toggleMeter}
-            onSignIn={() => setDialog({ kind: "sign-in", accountId: account.id })}
-            onRename={() => setDialog({ kind: "rename", account })}
-            onRemove={() => setDialog({ kind: "remove", account })}
-          />
-        ))}
-      </View>
+      {PRODUCTS.map((product) => {
+        const own = data?.accounts.filter((account) => account.product === product) ?? [];
+        return (
+          <View key={product} style={{ gap: 12 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <ProductLogo product={product} theme={theme} size={18} />
+              <Text style={{ color: theme.colors.foreground, fontSize: 17, fontWeight: "700" }}>{PRODUCT_NAMES[product]}</Text>
+              <View style={{ flexGrow: 1 }} />
+              <Button theme={theme} label={`Add ${PRODUCT_NAMES[product]} account`} primary onPress={() => setDialog({ kind: "sign-in", product })} />
+            </View>
+            {data && own.length === 0 ? <Text style={muted}>No {PRODUCT_NAMES[product]} accounts yet.</Text> : null}
+            <View style={{ flexDirection: narrow ? "column" : "row", flexWrap: "wrap", gap: GAP }}>
+              {own.map((account) => (
+                <AccountCard
+                  key={account.id}
+                  theme={theme}
+                  account={account}
+                  half={!narrow}
+                  routing={data!.routing.enabled}
+                  meters={metersFor(account)}
+                  onToggleMeter={toggleMeter}
+                  onSignIn={() => setDialog({ kind: "sign-in", product, accountId: account.id })}
+                  onRename={() => setDialog({ kind: "rename", account })}
+                  onRemove={() => setDialog({ kind: "remove", account })}
+                />
+              ))}
+            </View>
+          </View>
+        );
+      })}
       {display.settings.saveError ? (
         <Text style={{ color: theme.colors.statusDanger }}>{display.settings.saveError}</Text>
       ) : null}
@@ -807,7 +875,13 @@ export function AccountsScreen({ theme, layout }: PluginSurfaceProps) {
       </View>
 
       {dialog?.kind === "sign-in" ? (
-        <SignInModal theme={theme} accountId={dialog.accountId} logins={data?.logins ?? []} onClose={() => setDialog(null)} />
+        <SignInModal
+          theme={theme}
+          accountId={dialog.accountId}
+          product={dialog.product}
+          logins={data?.logins ?? []}
+          onClose={() => setDialog(null)}
+        />
       ) : null}
       {dialog?.kind === "rename" ? <RenameModal theme={theme} account={dialog.account} onClose={() => setDialog(null)} /> : null}
       {dialog?.kind === "remove" ? <RemoveModal theme={theme} account={dialog.account} onClose={() => setDialog(null)} /> : null}

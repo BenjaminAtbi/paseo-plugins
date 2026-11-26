@@ -1,17 +1,29 @@
 // Adapted from ZeroSub (https://github.com/kapybara-org/zerosub, MIT, Copyright (c) 2026 Kapybara).
+import { randomUUID } from "node:crypto";
 import type { PluginHookContext, PluginLifecycleEvents } from "@getpaseo/plugin/server";
-import type { AgentRoute, ReopenSummary, WaitingState } from "../../shared/accounts";
+import { PRODUCTS, PRODUCT_NAMES, type AgentRoute, type Product, type ReopenSummary, type WaitingState } from "../../shared/accounts";
 import type { RoutingPreferences } from "../../shared/settings";
 import { SWITCH_ROW_KIND, SWITCH_ROW_VERSION, type SwitchRow } from "../../shared/timeline";
 import { sessionEnv } from "./claude";
-import { prepareClaudeHome } from "./homes";
-import { detectClaudeLimit, detectClaudeSignOut, turnRows, type LimitHit, type TurnEvent } from "./limits";
+import { codexSessionEnv } from "./codex";
+import { forkHistory } from "./fork-history";
+import { prepareHome } from "./homes";
+import {
+  detectClaudeLimit,
+  detectClaudeSignOut,
+  detectCodexLimit,
+  detectCodexSignOut,
+  turnRows,
+  type LimitHit,
+  type TurnEvent,
+} from "./limits";
 import type { AccountRegistry, Account } from "./registry";
 import { Reopener } from "./reopen";
 import { chooseAccount, defaultAccount, isUsable, mostAvailable, targetFor } from "./routing";
 
-// Moves Claude agents between accounts: which account a session opens on, failover when a turn
-// runs into a usage limit or a lost sign-in, and the moves the Accounts page and pill ask for.
+// Moves Claude and Codex agents between accounts of their own product: which account a session
+// opens on, failover when a turn runs into a usage limit or a lost sign-in, and the moves the
+// Accounts page and pill ask for.
 
 type Paseo = PluginHookContext["paseo"];
 type SessionOpen = { agentId: string; provider: string; purpose: string; reason: "create" | "resume" | "refresh" | "import"; env: Record<string, string> };
@@ -36,6 +48,24 @@ interface AgentInfo {
   status: string;
   archived: boolean;
 }
+
+/** A live agent whose provider runs one of the products Load Balancer has accounts for. */
+interface ProductAgent extends AgentInfo {
+  product: Product;
+}
+
+/** How each product's CLI reports a limit or a lost sign-in, and how a session is pointed at a home. */
+const PRODUCT_CLI: Record<
+  Product,
+  {
+    detectLimit(turn: TurnEvent): LimitHit | null;
+    detectSignOut(turn: TurnEvent): string | null;
+    sessionEnv(home: string | null): Record<string, string | null>;
+  }
+> = {
+  claude: { detectLimit: detectClaudeLimit, detectSignOut: detectClaudeSignOut, sessionEnv },
+  codex: { detectLimit: detectCodexLimit, detectSignOut: detectCodexSignOut, sessionEnv: codexSessionEnv },
+};
 
 /** Open: idle, busy, starting, or stopped by a failed turn. */
 function isLive(status: string): boolean {
@@ -103,7 +133,7 @@ export class Switcher {
   /** When each agent was last told it won't be switched again for now. */
   private readonly noticeAt = new Map<string, number>();
   private agentCache: { at: number; agents: Promise<AgentInfo[]> } | null = null;
-  private providers: { at: number; claude: Promise<Set<string>> } | null = null;
+  private providers: { at: number; products: Promise<Map<string, Product>> } | null = null;
   /** The newest Paseo handle from a hook or call, for carrying on waiting agents between them. */
   private paseo: Paseo | null = null;
   private wakeTimer: ReturnType<typeof setInterval> | null = null;
@@ -131,24 +161,32 @@ export class Switcher {
 
   // ------------------------------------------------------------------ providers and agents
 
-  /** Providers that run Claude Code: `claude` and profiles extending it. */
-  private claudeProviders(paseo: Paseo): Promise<Set<string>> {
-    if (this.providers && Date.now() - this.providers.at < PROVIDERS_MS) return this.providers.claude;
-    const claude = paseo.config.get().then(({ config }) => {
+  /** The product each provider runs: `claude`, `codex`, and profiles extending either. */
+  private productProviders(paseo: Paseo): Promise<Map<string, Product>> {
+    if (this.providers && Date.now() - this.providers.at < PROVIDERS_MS) return this.providers.products;
+    const products = paseo.config.get().then(({ config }) => {
       const providers = (config.providers ?? {}) as Record<string, { extends?: unknown } | undefined>;
-      const names = new Set(["claude"]);
-      for (const [name, entry] of Object.entries(providers)) if (entry?.extends === "claude") names.add(name);
+      const names = new Map<string, Product>(PRODUCTS.map((product) => [product, product]));
+      for (const [name, entry] of Object.entries(providers)) {
+        const base = PRODUCTS.find((product) => product === entry?.extends);
+        if (base && !names.has(name)) names.set(name, base);
+      }
       return names;
     });
-    this.providers = { at: Date.now(), claude };
-    claude.catch(() => {
+    this.providers = { at: Date.now(), products };
+    products.catch(() => {
       this.providers = null;
     });
-    return claude;
+    return products;
+  }
+
+  /** The product a provider runs, or null when Load Balancer has no accounts for it. */
+  async productOf(paseo: Paseo, provider: string): Promise<Product | null> {
+    return (await this.productProviders(paseo)).get(provider) ?? null;
   }
 
   async isClaude(paseo: Paseo, provider: string): Promise<boolean> {
-    return (await this.claudeProviders(paseo)).has(provider);
+    return (await this.productOf(paseo, provider)) === "claude";
   }
 
   private async agentInfo(paseo: Paseo, agentId: string): Promise<AgentInfo | null> {
@@ -182,13 +220,16 @@ export class Switcher {
     return agents;
   }
 
-  /** Live Claude agents: the given ones (looked up fresh), or every one. */
-  private async liveClaudeAgents(paseo: Paseo, agentIds?: readonly string[]): Promise<AgentInfo[]> {
+  /** Claude and Codex agents: the given ones (looked up fresh), or every one. */
+  private async liveAgents(paseo: Paseo, agentIds?: readonly string[], includeClosed = false): Promise<ProductAgent[]> {
     const agents = agentIds
       ? (await Promise.all(agentIds.map((id) => this.agentInfo(paseo, id)))).filter((agent): agent is AgentInfo => agent !== null)
       : await this.listAgents(paseo);
-    const claude = await this.claudeProviders(paseo);
-    return agents.filter((agent) => !agent.archived && isLive(agent.status) && claude.has(agent.provider));
+    const products = await this.productProviders(paseo);
+    return agents.flatMap((agent) => {
+      const product = products.get(agent.provider);
+      return product && !agent.archived && (isLive(agent.status) || (includeClosed && agent.status === "closed")) ? [{ ...agent, product }] : [];
+    });
   }
 
   private async prefs(): Promise<RoutingPreferences | null> {
@@ -196,8 +237,8 @@ export class Switcher {
     return prefs?.enabled ? prefs : null;
   }
 
-  private target(agentId: string, autoSwitch: boolean): Account | undefined {
-    return targetFor(this.registry.current(), this.registry.readings(), agentId, autoSwitch);
+  private target(agentId: string, product: Product, autoSwitch: boolean): Account | undefined {
+    return targetFor(this.registry.scoped(product), this.registry.readings(), agentId, autoSwitch);
   }
 
   // ------------------------------------------------------------------ session open
@@ -206,9 +247,11 @@ export class Switcher {
   async route<Request extends SessionOpen>(request: Request, paseo: Paseo): Promise<Request | undefined> {
     this.remember(paseo);
     const prefs = await this.prefs();
-    if (!prefs || !(await this.isClaude(paseo, request.provider))) return undefined;
+    const product = prefs ? await this.productOf(paseo, request.provider) : null;
+    if (!prefs || !product) return undefined;
     const now = Date.now();
-    const state = this.registry.current();
+    const state = this.registry.scoped(product);
+    const sessions = this.registry.current().sessions;
     const decision = chooseAccount(state, this.registry.readings(now), {
       agentId: request.agentId,
       reason: request.reason,
@@ -218,12 +261,12 @@ export class Switcher {
     if (!decision) return undefined;
     const { account } = decision;
     if (account.home) {
-      await prepareClaudeHome(account.home).catch((error: unknown) => log(`could not refresh the home of ${account.label}`, error));
+      await prepareHome(product, account.home).catch((error: unknown) => log(`could not refresh the home of ${account.label}`, error));
     }
     const interactive = request.purpose === "interactive";
     const seenBinding = state.bindings[request.agentId]?.accountId;
     const bindingChanged = decision.bind !== null && seenBinding !== decision.bind.accountId;
-    const sessionChanged = interactive && state.sessions[request.agentId]?.accountId !== account.id;
+    const sessionChanged = interactive && sessions[request.agentId]?.accountId !== account.id;
     if (bindingChanged || sessionChanged) {
       await this.registry.update((draft) => {
         // Don't overwrite a choice the user made while this decision was being taken.
@@ -241,7 +284,7 @@ export class Switcher {
       })`,
     );
     const env = { ...request.env };
-    for (const [key, value] of Object.entries(sessionEnv(account.home))) {
+    for (const [key, value] of Object.entries(PRODUCT_CLI[product].sessionEnv(account.home))) {
       if (value === null) delete env[key];
       else env[key] = value;
     }
@@ -253,27 +296,29 @@ export class Switcher {
   async onTurnEnded(event: TurnEnded, paseo: Paseo): Promise<void> {
     this.remember(paseo);
     const prefs = await this.prefs();
-    if (!prefs || !(await this.isClaude(paseo, event.agent.provider))) return;
+    const product = prefs ? await this.productOf(paseo, event.agent.provider) : null;
+    if (!prefs || !product) return;
     const agentId = event.agent.id;
+    const cli = PRODUCT_CLI[product];
     if (event.outcome.kind !== "canceled") {
       const turn = await this.turnWithTimeline(paseo, event);
-      const hit = detectClaudeLimit(turn);
-      if (hit) return this.handleUnavailable(paseo, prefs, agentId, { kind: "limit", hit });
-      if (detectClaudeSignOut(turn)) {
-        const account = this.registry.runningOn(agentId);
+      const hit = cli.detectLimit(turn);
+      if (hit) return this.handleUnavailable(paseo, prefs, agentId, product, { kind: "limit", hit });
+      if (cli.detectSignOut(turn)) {
+        const account = this.registry.runningOn(agentId, product);
         if (account && (await this.registry.confirmSignedOut(account.id))) {
-          return this.handleUnavailable(paseo, prefs, agentId, { kind: "signed_out" });
+          return this.handleUnavailable(paseo, prefs, agentId, product, { kind: "signed_out" });
         }
       }
       // A turn that got through: whoever was waiting has carried on.
       await this.stopWaiting(agentId);
     }
-    if (this.deferred.has(agentId)) await this.finishDeferred(paseo, agentId, prefs);
+    if (this.deferred.has(agentId)) await this.finishDeferred(paseo, agentId, product, prefs);
   }
 
   /**
    * Paseo 0.13 stopped copying the conversation into turn-ended hooks: `timeline` is always `[]`.
-   * Claude reports its limits as an ordinary reply, so the tail of the agent's timeline is paged here
+   * Claude reports its limits as an ordinary reply (Codex as an error row), so the tail of the agent's timeline is paged here
    * and only this turn's rows are read. If the page can't be read in time the event stands.
    */
   private async turnWithTimeline(paseo: Paseo, event: TurnEnded): Promise<TurnEvent> {
@@ -305,20 +350,20 @@ export class Switcher {
   }
 
   /** Carries out a switch that waited for the agent's turn to end, unless it's no longer wanted. */
-  private async finishDeferred(paseo: Paseo, agentId: string, prefs: RoutingPreferences): Promise<void> {
+  private async finishDeferred(paseo: Paseo, agentId: string, product: Product, prefs: RoutingPreferences): Promise<void> {
     const row = this.deferred.get(agentId) ?? null;
     this.deferred.delete(agentId);
-    const current = this.registry.runningOn(agentId);
-    if (!current || this.target(agentId, prefs.autoSwitch)?.id === current.id) return; // Switched back meanwhile.
+    const current = this.registry.runningOn(agentId, product);
+    if (!current || this.target(agentId, product, prefs.autoSwitch)?.id === current.id) return; // Switched back meanwhile.
     const outcome = await this.reopenAgent(paseo, agentId, row, true);
-    if (outcome === "reopened" && row) await this.appendRow(paseo, agentId, this.landed(row, agentId));
+    if (outcome === "reopened" && row) await this.appendRow(paseo, agentId, this.landed(row, agentId, product));
   }
 
   // ------------------------------------------------------------------ failover
 
-  private async handleUnavailable(paseo: Paseo, prefs: RoutingPreferences, agentId: string, problem: Problem): Promise<void> {
+  private async handleUnavailable(paseo: Paseo, prefs: RoutingPreferences, agentId: string, product: Product, problem: Problem): Promise<void> {
     if (this.switching.has(agentId)) return;
-    const account = this.registry.runningOn(agentId);
+    const account = this.registry.runningOn(agentId, product);
     if (!account) return;
     this.switching.add(agentId);
     try {
@@ -347,7 +392,8 @@ export class Switcher {
     }
 
     if (!prefs.autoSwitch) return;
-    if (this.registry.runningOn(agentId)?.id !== account.id) return; // Already moved.
+    const { product } = account;
+    if (this.registry.runningOn(agentId, product)?.id !== account.id) return; // Already moved.
     const base = { from: account.label, resetsAt, continued: false, detail: null, at: new Date(now).toISOString() };
     if (!this.guard.allows(agentId, now)) {
       console.warn(`[Load Balancer] not switching ${agentId} again: it changed accounts ${this.guard.limit} times in 10 minutes`);
@@ -363,7 +409,7 @@ export class Switcher {
       }
       return;
     }
-    const next = mostAvailable(this.registry.current(), this.registry.readings(now), new Set([account.id]));
+    const next = mostAvailable(this.registry.scoped(product), this.registry.readings(now), new Set([account.id]));
     if (!next) {
       if (problem.kind === "limit") {
         await this.registry.update((draft) => {
@@ -383,7 +429,7 @@ export class Switcher {
     await this.appendRow(
       paseo,
       agentId,
-      this.landed({ ...base, to: next.label, reason: problem.kind, continued, outcome: outcome === "reopened" ? "switched" : "pending" }, agentId),
+      this.landed({ ...base, to: next.label, reason: problem.kind, continued, outcome: outcome === "reopened" ? "switched" : "pending" }, agentId, product),
     );
     if (continued) {
       await paseo.agents
@@ -451,12 +497,17 @@ export class Switcher {
     // Gone, or already carried on by hand. A closed agent still waits: Paseo unloads idle agents
     // after a while, and a message opens it again.
     if (!agent || agent.archivedAt) return this.stopWaiting(agentId);
+    const waitedOn = this.registry.current().waiting[agentId]?.accountId;
+    const product =
+      (await this.productOf(paseo, agent.provider)) ??
+      this.registry.current().accounts.find((account) => account.id === waitedOn)?.product ??
+      "claude";
     const closed = agent.status === "closed";
     if (!closed && !settled(agent.status)) return this.stopWaiting(agentId);
     const now = Date.now();
     const readings = this.registry.readings(now);
-    const own = this.registry.runningOn(agentId);
-    const routed = prefs.autoSwitch ? this.target(agentId, true) : undefined;
+    const own = this.registry.runningOn(agentId, product);
+    const routed = prefs.autoSwitch ? this.target(agentId, product, true) : undefined;
     const target = own && isUsable(own, readings) ? own : routed && isUsable(routed, readings) ? routed : undefined;
     if (!target) return; // Still full.
     const at = new Date(now).toISOString();
@@ -482,6 +533,7 @@ export class Switcher {
       this.landed(
         { from: own?.label ?? null, to: target.label, reason: "freed", resetsAt: null, continued, outcome: moving ? (closed ? "pending" : "switched") : "stayed", detail: null, at },
         agentId,
+        product,
       ),
     );
     console.log(`[Load Balancer] ${target.label} has room again; ${continued ? "carrying on" : "noted on"} agent ${agentId}`);
@@ -519,10 +571,10 @@ export class Switcher {
   }
 
   /** Did this agent's own last turn end on a limit? Then its own failover (with a follow-up) handles it. */
-  private async lastTurnHitLimit(paseo: Paseo, agentId: string): Promise<boolean> {
+  private async lastTurnHitLimit(paseo: Paseo, agentId: string, product: Product): Promise<boolean> {
     try {
       const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 40 });
-      return detectClaudeLimit({ outcome: { kind: "completed" }, timeline: page.entries.map((entry) => entry.item) }) !== null;
+      return PRODUCT_CLI[product].detectLimit({ outcome: { kind: "completed" }, timeline: page.entries.map((entry) => entry.item) }) !== null;
     } catch {
       return true; // When unsure, leave it alone.
     }
@@ -531,19 +583,21 @@ export class Switcher {
   /** Idle agents still on an exhausted account would fail on their next turn; move them now. */
   private async moveIdleAgentsOff(paseo: Paseo, accountId: string, except: string, reason: "limit" | "signed_out"): Promise<void> {
     const from = this.registry.current().accounts.find((account) => account.id === accountId);
-    const candidates = (await this.liveClaudeAgents(paseo))
-      .filter((agent) => agent.id !== except && this.registry.runningOn(agent.id)?.id === accountId)
+    if (!from) return;
+    const { product } = from;
+    const candidates = (await this.liveAgents(paseo))
+      .filter((agent) => agent.product === product && agent.id !== except && this.registry.runningOn(agent.id, product)?.id === accountId)
       .map((agent) => agent.id);
     for (const agentId of candidates) {
       if (this.switching.has(agentId) || !this.guard.allows(agentId, Date.now())) continue;
       const info = await this.agentInfo(paseo, agentId);
       if (!info || info.archived || !settled(info.status)) continue;
-      if (await this.lastTurnHitLimit(paseo, agentId)) continue;
+      if (await this.lastTurnHitLimit(paseo, agentId, product)) continue;
       this.switching.add(agentId);
       try {
         const now = Date.now();
-        if (this.registry.runningOn(agentId)?.id !== accountId) continue;
-        const next = mostAvailable(this.registry.current(), this.registry.readings(now), new Set([accountId]));
+        if (this.registry.runningOn(agentId, product)?.id !== accountId) continue;
+        const next = mostAvailable(this.registry.scoped(product), this.registry.readings(now), new Set([accountId]));
         if (!next) return;
         await this.registry.update((draft) => {
           draft.bindings[agentId] = { accountId: next.id, source: "auto", at: new Date(now).toISOString() };
@@ -555,16 +609,17 @@ export class Switcher {
           agentId,
           this.landed(
             {
-              from: from?.label ?? null,
+              from: from.label,
               to: next.label,
               reason,
-              resetsAt: from?.limitedUntil ?? null,
+              resetsAt: from.limitedUntil ?? null,
               continued: false,
               outcome: "switched",
               detail: null,
               at: new Date(now).toISOString(),
             },
             agentId,
+            product,
           ),
         );
       } finally {
@@ -576,8 +631,8 @@ export class Switcher {
   // ------------------------------------------------------------------ reopening
 
   /** Names the account the agent actually reopened on in its timeline note. */
-  private landed(row: SwitchRow, agentId: string): SwitchRow {
-    const label = row.outcome === "switched" ? this.registry.runningOn(agentId)?.label : undefined;
+  private landed(row: SwitchRow, agentId: string, product: Product): SwitchRow {
+    const label = row.outcome === "switched" ? this.registry.runningOn(agentId, product)?.label : undefined;
     return label ? { ...row, to: label } : row;
   }
 
@@ -630,10 +685,10 @@ export class Switcher {
     const summary: ReopenSummary = { reopened: 0, deferred: 0, failed: 0 };
     const prefs = await this.prefs();
     if (!prefs) return summary;
-    for (const agent of await this.liveClaudeAgents(paseo, agentIds)) {
+    for (const agent of await this.liveAgents(paseo, agentIds)) {
       if (this.switching.has(agent.id)) continue;
-      const current = this.registry.current().sessions[agent.id]?.accountId ?? this.registry.runningOn(agent.id)?.id;
-      const target = this.target(agent.id, prefs.autoSwitch);
+      const current = this.registry.current().sessions[agent.id]?.accountId ?? this.registry.runningOn(agent.id, agent.product)?.id;
+      const target = this.target(agent.id, agent.product, prefs.autoSwitch);
       if (!target || target.id === current) continue;
       const row: SwitchRow = {
         from: (current && (this.registry.current().accounts.find((account) => account.id === current)?.label ?? fromLabels.get(current))) ?? null,
@@ -648,7 +703,7 @@ export class Switcher {
       const outcome = await this.reopenAgent(paseo, agent.id, row);
       if (outcome === "reopened") {
         summary.reopened += 1;
-        await this.appendRow(paseo, agent.id, this.landed(row, agent.id));
+        await this.appendRow(paseo, agent.id, this.landed(row, agent.id, agent.product));
       } else if (outcome === "deferred") summary.deferred += 1;
       else if (outcome === "failed") summary.failed += 1;
     }
@@ -671,7 +726,7 @@ export class Switcher {
 
   // ------------------------------------------------------------------ view and actions
 
-  /** Where each live Claude agent is routed, and how many agents each account has. */
+  /** Where each live Claude and Codex agent is routed, and how many agents each account has. */
   async view(paseo: Paseo): Promise<{ agents: AgentRoute[]; counts: Map<string, number>; canReopen: boolean }> {
     this.remember(paseo);
     const prefs = await this.prefs();
@@ -679,16 +734,18 @@ export class Switcher {
     const agents: AgentRoute[] = [];
     if (!prefs) return { agents, counts, canReopen: (await this.reopener.locate()) !== null };
     const state = this.registry.current();
-    for (const agent of await this.liveClaudeAgents(paseo)) {
-      const target = this.target(agent.id, prefs.autoSwitch);
+    for (const agent of await this.liveAgents(paseo, undefined, true)) {
+      const target = this.target(agent.id, agent.product, prefs.autoSwitch);
       if (!target) continue;
-      counts.set(target.id, (counts.get(target.id) ?? 0) + 1);
-      const current = this.registry.runningOn(agent.id);
+      const live = isLive(agent.status);
+      if (live) counts.set(target.id, (counts.get(target.id) ?? 0) + 1);
+      const current = live ? this.registry.runningOn(agent.id, agent.product) : undefined;
       agents.push({
         agentId: agent.id,
         accountId: target.id,
         pinned: Boolean(state.bindings[agent.id]),
         pendingFrom: current && current.id !== target.id ? current.id : null,
+        product: agent.product,
       });
     }
     return { agents, counts, canReopen: (await this.reopener.locate()) !== null };
@@ -699,16 +756,18 @@ export class Switcher {
     if (!account.signedIn) throw new Error(`${account.label} is signed out. Sign it in first.`);
     if (account.disabled) throw new Error(`${account.label} is disabled. Enable it before making it the default.`);
     const prefs = await this.prefs();
+    const { product } = account;
     await this.registry.update((draft) => {
-      draft.defaultAccountId = accountId;
+      draft.defaults[product] = accountId;
     });
     if (!prefs) return { reopened: 0, deferred: 0, failed: 0 };
+    const own = (await this.liveAgents(paseo)).filter((agent) => agent.product === product);
     if (!prefs.moveAgentsOnDefaultChange) {
       // The new default is for what comes next: open agents stay on the account they run on.
-      const moving = await this.keepOpenAgents(paseo, accountId);
+      const moving = await this.keepOpenAgents(own, accountId);
       return moving.length > 0 ? this.reconcile(paseo, "default", moving) : { reopened: 0, deferred: 0, failed: 0 };
     }
-    return this.reconcile(paseo, "default");
+    return own.length > 0 ? this.reconcile(paseo, "default", own.map((agent) => agent.id)) : { reopened: 0, deferred: 0, failed: 0 };
   }
 
   /**
@@ -716,15 +775,14 @@ export class Switcher {
    * doesn't move it. An account that can't be used right now is no place to keep work, so those
    * agents come back to be moved.
    */
-  private async keepOpenAgents(paseo: Paseo, newDefault: string): Promise<string[]> {
-    const open = await this.liveClaudeAgents(paseo);
+  private async keepOpenAgents(open: readonly ProductAgent[], newDefault: string): Promise<string[]> {
     const readings = this.registry.readings();
     const moving: string[] = [];
     const at = new Date().toISOString();
     await this.registry.update((draft) => {
       for (const agent of open) {
         if (draft.bindings[agent.id]) continue;
-        const current = this.registry.runningOn(agent.id);
+        const current = this.registry.runningOn(agent.id, agent.product);
         if (!current || !isUsable(current, readings)) moving.push(agent.id);
         else if (current.id !== newDefault) draft.bindings[agent.id] = { accountId: current.id, source: "auto", at };
       }
@@ -739,7 +797,9 @@ export class Switcher {
   async setEnabled(paseo: Paseo, accountId: string, enabled: boolean): Promise<ReopenSummary> {
     const account = this.registry.require(accountId);
     if (account.disabled === !enabled) return { reopened: 0, deferred: 0, failed: 0 };
-    const others = this.registry.current().accounts.filter((other) => other.id !== accountId && other.signedIn && !other.disabled);
+    const others = this.registry
+      .current()
+      .accounts.filter((other) => other.product === account.product && other.id !== accountId && other.signedIn && !other.disabled);
     if (!enabled && others.length === 0) throw new Error(`${account.label} is the only account in use. Add or enable another one first.`);
     await this.registry.setDisabled(accountId, !enabled);
     console.log(`[Load Balancer] ${account.label} is ${enabled ? "enabled" : "disabled"}`);
@@ -758,9 +818,11 @@ export class Switcher {
   async setAgentAccount(paseo: Paseo, agentId: string, accountId: string | null): Promise<ReopenSummary> {
     const info = await this.agentInfo(paseo, agentId);
     if (!info) throw new Error("That agent is no longer available.");
-    if (!(await this.isClaude(paseo, info.provider))) throw new Error(`${info.provider} agents don't use Claude accounts.`);
-    const target = accountId ? this.registry.require(accountId) : defaultAccount(this.registry.current());
+    const product = await this.productOf(paseo, info.provider);
+    if (!product) throw new Error(`${info.provider} agents don't use Load Balancer's accounts.`);
+    const target = accountId ? this.registry.require(accountId) : defaultAccount(this.registry.scoped(product));
     if (!target) throw new Error("There is no account to use.");
+    if (target.product !== product) throw new Error(`${target.label} is a ${target.product === "codex" ? "Codex" : "Claude"} account; this agent runs ${product === "codex" ? "Codex" : "Claude"}.`);
     if (!target.signedIn) throw new Error(`${target.label} is signed out. Sign it in first.`);
     if (accountId && target.disabled) throw new Error(`${target.label} is disabled. Enable it in Accounts first.`);
     await this.registry.update((draft) => {
@@ -770,6 +832,59 @@ export class Switcher {
       delete draft.waiting[agentId];
     });
     return this.reconcile(paseo, "manual", [agentId]);
+  }
+
+  /** Start a separate agent in the source workspace, pinned before its first provider session. */
+  async forkAgentAccount(paseo: Paseo, agentId: string, accountId: string): Promise<{ agentId: string; warning?: string }> {
+    if (!(await this.prefs())) throw new Error("Enable Load Balancer routing before forking to an account.");
+    const source = paseo.agents.ref(agentId);
+    const agent = (await source.refresh())?.agent;
+    if (!agent?.workspaceId || agent.archivedAt) throw new Error("The source chat is no longer available in a workspace.");
+    const account = this.registry.require(accountId);
+    if ((await this.productOf(paseo, agent.provider)) === account.product) {
+      throw new Error("Use the account switcher to switch within this provider.");
+    }
+
+    const { models, error } = await paseo.providers.listModels(account.product, { cwd: agent.cwd });
+    const model = models?.[0];
+    if (!model) throw new Error(error || `No ${PRODUCT_NAMES[account.product]} model is available in this workspace.`);
+    const history = await forkHistory(source);
+    const forkId = randomUUID();
+    await this.registry.update((draft) => {
+      const target = draft.accounts.find((entry) => entry.id === accountId);
+      if (!target || !isUsable(target, this.registry.readings())) {
+        throw new Error("That account is unavailable. Pick an enabled, signed-in account with usage left.");
+      }
+      draft.bindings[forkId] = { accountId, source: "user", at: new Date().toISOString() };
+    });
+
+    let fork: ReturnType<Paseo["agents"]["ref"]>;
+    try {
+      fork = await paseo.workspaces.ref(agent.workspaceId).agents.create({
+        agentId: forkId,
+        config: { provider: `${account.product}/${model.id}` },
+        title: `${PRODUCT_NAMES[account.product]} fork${agent.title ? ` of ${agent.title}` : ""}`,
+      });
+    } catch (error) {
+      if (!this.registry.current().sessions[forkId]) {
+        await this.registry.update((draft) => { delete draft.bindings[forkId]; });
+      }
+      throw error;
+    }
+    if (fork.id !== forkId || this.registry.current().sessions[forkId]?.accountId !== accountId) {
+      throw new Error("The fork was created, but Paseo did not open it on the selected account. No history was sent.");
+    }
+    this.agentCache = null;
+    if (history) {
+      try {
+        await fork.send("I’m starting a fork of another chat. Treat the attached history as background. Wait for my next instruction without taking any actions.", {
+          attachments: [{ type: "text", mimeType: "text/plain", contextKind: "chat_history", title: "Source chat history", text: history }],
+        });
+      } catch (error) {
+        return { agentId: fork.id, warning: `The fork opened, but Paseo could not confirm the history handoff. ${error instanceof Error ? error.message : String(error)}` };
+      }
+    }
+    return { agentId: fork.id };
   }
 
   /** Removes an account, then moves the agents that were on it. */

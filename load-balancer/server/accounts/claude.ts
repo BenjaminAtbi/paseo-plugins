@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { AccountWindow } from "../../shared/accounts";
 import { claudeCommand, describeCommand, type ClaudeCommand } from "./claude-command";
 import { mainClaudeDir, mainClaudeGlobalConfig } from "./paths";
-import { firstUrl, run, stripAnsi } from "./process";
+import { firstUrl, run, spawnable, stripAnsi } from "./process";
 
 // Talks to Claude Code and Anthropic for one account home. Tokens are read only to ask for usage,
 // and are never logged or stored.
@@ -24,7 +24,7 @@ export interface Identity {
 }
 
 export type UsageRead =
-  | { kind: "ok"; windows: AccountWindow[]; readAt: string; cached: boolean }
+  | { kind: "ok"; windows: AccountWindow[]; readAt: string; cached: boolean; /** The plan the reading names, if it does. */ plan?: string | null }
   | { kind: "limited"; retryAfterMs: number }
   | { kind: "error"; message: string };
 
@@ -214,15 +214,25 @@ export function parseUsage(body: unknown): AccountWindow[] {
 export interface LoginProgress {
   step: "starting" | "waiting" | "verifying";
   codeUrl: string | null;
+  /** A one-time code to enter on the sign-in page (Codex's device sign-in). */
+  userCode: string | null;
   message: string | null;
+}
+
+/** A CLI sign-in in progress, whatever the product. */
+export interface Login {
+  readonly progress: LoginProgress;
+  readonly finished: Promise<{ ok: boolean; message: string | null }>;
+  submitCode(code: string): void;
+  cancel(): void;
 }
 
 /**
  * `claude auth login --claudeai` against a home. It opens the browser on this computer itself and
  * also prints a sign-in link whose page shows a code to paste back, which works from any device.
  */
-export class ClaudeLogin {
-  progress: LoginProgress = { step: "starting", codeUrl: null, message: null };
+export class ClaudeLogin implements Login {
+  progress: LoginProgress = { step: "starting", codeUrl: null, userCode: null, message: null };
   readonly finished: Promise<{ ok: boolean; message: string | null }>;
   private readonly child;
   private stdout = "";
@@ -232,7 +242,8 @@ export class ClaudeLogin {
 
   /** `claude`: from `claudeCommand()`, resolved by the caller since a constructor can't wait for it. */
   constructor(home: string, claude: ClaudeCommand) {
-    this.child = spawn(claude.command, [...claude.args, "auth", "login", "--claudeai"], { env: claudeEnv(home), stdio: ["pipe", "pipe", "pipe"] });
+    const target = spawnable(claude.command, [...claude.args, "auth", "login", "--claudeai"]);
+    this.child = spawn(target.command, target.args, { ...target.options, env: claudeEnv(home), stdio: ["pipe", "pipe", "pipe"] });
     this.child.stdin.on("error", () => undefined);
     this.finished = new Promise((resolve) => {
       this.child.on("error", (error) =>

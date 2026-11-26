@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { FIVE_HOUR_MS, isShown, settledMeter, type Meter } from "../shared/usage";
 import { formatPct, toneColor, useDisplaySettings, useUsageRows } from "./data";
+import { ProductLogo, rowProduct } from "./logos";
 import { CountdownBar, MeterBar } from "./meter";
 
 const TICK_MS = 5_000;
@@ -47,7 +48,7 @@ export function UsageFooter({ theme, openScreen }: PluginSidebarItemProps) {
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel="Claude accounts"
+      accessibilityLabel="Accounts"
       onPress={() => openScreen({ screenId: "accounts" })}
       style={({ pressed }) => ({
         width: "100%",
@@ -60,9 +61,15 @@ export function UsageFooter({ theme, openScreen }: PluginSidebarItemProps) {
     >
       {rows.map((row) => (
         <View key={row.key} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Text numberOfLines={1} style={{ width: 72, fontSize: 11, color: muted }}>
-            {row.name}
-          </Text>
+          <View style={{ width: 72, flexDirection: "row", alignItems: "center", gap: 4 }}>
+            {(() => {
+              const product = rowProduct(row.title);
+              return product ? <ProductLogo product={product} theme={theme} size={10} color={muted} /> : null;
+            })()}
+            <Text numberOfLines={1} style={{ flex: 1, fontSize: 11, color: muted }}>
+              {row.name}
+            </Text>
+          </View>
           {row.meters.map((meter) => {
             const left = countdown(meter, now);
             const color =

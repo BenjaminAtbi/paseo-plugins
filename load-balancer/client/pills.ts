@@ -1,24 +1,23 @@
 // Adapted from ZeroSub (https://github.com/kapybara-org/zerosub, MIT, Copyright (c) 2026 Kapybara).
 import type { PluginButton, PluginButtonMenuEntry, PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
-import { setAgentAccountRpc, type AccountView } from "../shared/accounts";
+import { PRODUCTS, PRODUCT_NAMES, setAgentAccountRpc, type AccountView } from "../shared/accounts";
+import { productButtonIcons } from "./logos";
 import { shortLabel, type AccountsState, type AccountsStore } from "./store";
 
 /** The most agents Paseo returns per page. */
 const PAGE_SIZE = 200;
-const MAX_PAGES = 10;
-
 interface TrackedAgent {
   id: string;
   workspaceId: string;
+  provider: string;
 }
 
-/**
- * One composer pill per Claude agent showing the account it runs on. Tapping it opens a menu of
- * the accounts. Pills only appear while routing is on and there is more than one account.
- */
-export function contributePills(client: PluginClientContext, store: AccountsStore): () => void {
+type OpenFork = (agentId: string, accountId: string) => void;
+
+/** One composer pill per chat. Accounts on another provider open a fork. */
+export function contributePills(client: PluginClientContext, store: AccountsStore, openFork: OpenFork): () => void {
   const agents = new Map<string, TrackedAgent>();
-  const pills = new Map<string, { registration: PluginButtonRegistration; key: string }>();
+  const pills = new Map<string, { registration: PluginButtonRegistration; key: string; workspaceId: string }>();
   const lifetime = new AbortController();
   let stopped = false;
 
@@ -26,20 +25,20 @@ export function contributePills(client: PluginClientContext, store: AccountsStor
     if (stopped) return;
     const state = store.current();
     for (const [agentId, pill] of pills) {
-      if (!agents.has(agentId)) {
+      if (agents.get(agentId)?.workspaceId !== pill.workspaceId) {
         pill.registration.remove();
         pills.delete(agentId);
       }
     }
     for (const agent of agents.values()) {
-      const button = state ? buttonFor(client, store, state, agent) : null;
+      const button = state ? buttonFor(client, store, state, agent, openFork) : null;
       const existing = pills.get(agent.id);
       if (!button) {
         existing?.registration.remove();
         pills.delete(agent.id);
         continue;
       }
-      const key = JSON.stringify([button.label, button.title, button.icon, menuKey(button)]);
+      const key = JSON.stringify([button.label, button.title, menuKey(button)]);
       if (existing) {
         if (existing.key !== key) {
           existing.registration.update(button);
@@ -49,7 +48,7 @@ export function contributePills(client: PluginClientContext, store: AccountsStor
       }
       try {
         const registration = client.addComposerPill({ id: "account", workspaceId: agent.workspaceId, agentId: agent.id, button });
-        pills.set(agent.id, { registration, key });
+        pills.set(agent.id, { registration, key, workspaceId: agent.workspaceId });
       } catch (error) {
         console.warn("[Load Balancer] could not add account pill", error);
       }
@@ -58,8 +57,9 @@ export function contributePills(client: PluginClientContext, store: AccountsStor
 
   const unsubscribeStore = store.subscribe(sync);
 
-  const track = (agent: { id: string; workspaceId?: string | null }) => {
-    if (agent.workspaceId) agents.set(agent.id, { id: agent.id, workspaceId: agent.workspaceId });
+  const track = (agent: { id: string; workspaceId?: string | null; provider: string; archivedAt?: string | null }) => {
+    if (agent.workspaceId && !agent.archivedAt) agents.set(agent.id, { id: agent.id, workspaceId: agent.workspaceId, provider: agent.provider });
+    else agents.delete(agent.id);
   };
 
   // The subscription covers the newest page and every later change. Older agents come from the
@@ -67,12 +67,13 @@ export function contributePills(client: PluginClientContext, store: AccountsStor
   const newestFirst = () => [{ key: "updated_at" as const, direction: "desc" as const }];
   let snapshots = 0;
   async function loadOlder(cursor: string | null, generation: number): Promise<void> {
-    for (let page = 1; cursor && page < MAX_PAGES; page += 1) {
+    while (cursor) {
       const result = await client.paseo.agents.list({ signal: lifetime.signal, sort: newestFirst(), page: { limit: PAGE_SIZE, cursor } });
       if (stopped || generation !== snapshots) return;
       for (const { agent } of result.entries) track(agent);
       sync();
-      cursor = result.pageInfo.hasMore ? (result.pageInfo.nextCursor ?? null) : null;
+      const next = result.pageInfo.nextCursor;
+      cursor = result.pageInfo.hasMore && next && next !== cursor ? next : null;
     }
   }
 
@@ -118,28 +119,31 @@ export function contributePills(client: PluginClientContext, store: AccountsStor
   };
 }
 
-function buttonFor(client: PluginClientContext, store: AccountsStore, state: AccountsState, agent: TrackedAgent): PluginButton | null {
-  if (!state.routing.enabled || !state.routing.showComposerPill || state.accounts.length < 2) return null;
-  // Only Claude agents are routed, so only they appear in `agents`.
+function buttonFor(client: PluginClientContext, store: AccountsStore, state: AccountsState, agent: TrackedAgent, openFork: OpenFork): PluginButton | null {
+  if (!state.routing.showComposerPill) return null;
   const route = state.agents.find((entry) => entry.agentId === agent.id);
-  if (!route) return null;
-  const current = state.accounts.find((account) => account.id === route.accountId);
-  if (!current) return null;
+  const product = route?.product ?? PRODUCTS.find((entry) => entry === agent.provider);
+  const current = state.accounts.find((account) => account.id === route?.accountId);
 
   const choose = (accountId: string | null) => async () => {
     await store.rpc(setAgentAccountRpc, { agentId: agent.id, accountId });
   };
-  const items: PluginButtonMenuEntry[] = state.accounts.map((account, index) => ({
-    kind: "item",
-    id: `account-${index}`,
-    title: menuTitle(account),
-    icon: account.id === current.id ? "CircleCheck" : "Circle",
-    disabled: account.status === "signed_out" || account.status === "disabled" || account.id === current.id,
-    behavior: { kind: "action", onPress: choose(account.id) },
-  }));
+  const accounts = [...state.accounts].sort((a, b) => Number(b.product === product) - Number(a.product === product));
+  const items: PluginButtonMenuEntry[] = accounts.map((account) => {
+    const selected = account.id === current?.id;
+    const fork = product !== account.product;
+    return {
+      kind: "item",
+      id: `account-${account.id}`,
+      title: `${PRODUCT_NAMES[account.product]} · ${menuTitle(account)}${selected ? " (current)" : fork ? " · Fork in new tab" : ""}`,
+      icon: productButtonIcons[account.product],
+      disabled: !state.routing.enabled || !account.signedIn || account.disabled || selected || (fork && account.status === "limited"),
+      behavior: { kind: "action", onPress: fork ? () => openFork(agent.id, account.id) : choose(account.id) },
+    };
+  });
   items.push({ kind: "separator", id: "manage-divider" });
-  if (route.pinned) {
-    const fallback = state.accounts.find((account) => account.isDefault);
+  if (route?.pinned) {
+    const fallback = accounts.find((account) => account.product === product && account.isDefault);
     items.push({
       kind: "item",
       id: "follow-default",
@@ -156,11 +160,12 @@ function buttonFor(client: PluginClientContext, store: AccountsStore, state: Acc
     behavior: { kind: "action", onPress: () => client.openScreen({ screenId: "accounts" }) },
   });
 
-  const pending = route.pendingFrom ? " (after this turn)" : "";
+  const pending = route?.pendingFrom ? " (after this turn)" : "";
+  const limited = current?.status === "limited" ? " — limit reached" : "";
   return {
-    title: `Account: ${current.label}${current.email && current.email !== current.label ? ` (${current.email})` : ""}`,
-    icon: current.status === "limited" ? "CircleAlert" : "CircleUserRound",
-    label: `${shortLabel(current)}${pending}`,
+    title: product && current ? `${PRODUCT_NAMES[product]} account: ${current.label}${current.email && current.email !== current.label ? ` (${current.email})` : ""}${limited}` : "Accounts",
+    icon: product ? productButtonIcons[product] : "Users",
+    label: current ? `${shortLabel(current)}${limited}${pending}` : "Accounts",
     behavior: { kind: "menu", items },
   };
 }
@@ -176,10 +181,8 @@ function menuTitle(account: AccountView): string {
   return peak === null ? account.label : `${account.label} — ${Math.round(peak)}% used`;
 }
 
-function menuKey(button: PluginButton): string {
+function menuKey(button: PluginButton) {
   return button.behavior.kind === "menu"
-    ? button.behavior.items
-        .map((item) => (item.kind === "item" ? `${item.id}:${item.title}:${String(item.icon)}:${item.disabled}` : item.id))
-        .join("|")
-    : "";
+    ? button.behavior.items.map((item) => (item.kind === "item" ? [item.id, item.title, item.disabled] : item.id))
+    : [];
 }

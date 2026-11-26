@@ -1,6 +1,37 @@
 // From ZeroSub (https://github.com/kapybara-org/zerosub, MIT, Copyright (c) 2026 Kapybara).
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { existsSync } from "node:fs";
+import { delimiter, extname, isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+
+/**
+ * A command as `spawn` can start it. On Windows an npm-installed CLI (Codex's, for one) is a `.cmd`
+ * shim, which Node only runs through the shell; its arguments are quoted for `cmd.exe` here.
+ */
+export function spawnable(command: string, args: readonly string[]): { command: string; args: string[]; options: SpawnOptions } {
+  if (process.platform !== "win32") return { command, args: [...args], options: {} };
+  const resolved = resolveOnPath(command);
+  if (!resolved || !/\.(?:cmd|bat)$/i.test(resolved)) return { command, args: [...args], options: {} };
+  const quote = (value: string) => (/^[\w./:\\=-]+$/.test(value) ? value : `"${value.replace(/"/g, '""')}"`);
+  const line = [`"${resolved}"`, ...args.map(quote)].join(" ");
+  return {
+    command: process.env.ComSpec || "cmd.exe",
+    args: ["/d", "/s", "/c", `"${line}"`],
+    options: { windowsVerbatimArguments: true },
+  };
+}
+
+function resolveOnPath(command: string): string | null {
+  const extensions = (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean);
+  const candidates = (base: string) => (extname(base) ? [base] : extensions.map((extension) => base + extension.toLowerCase()));
+  if (isAbsolute(command) || /[\\/]/.test(command)) return candidates(command).find((path) => existsSync(path)) ?? null;
+  for (const directory of (process.env.PATH || "").split(delimiter)) {
+    if (!directory) continue;
+    const found = candidates(join(directory, command)).find((path) => existsSync(path));
+    if (found) return found;
+  }
+  return null;
+}
 
 export interface RunResult {
   code: number | null;
@@ -31,7 +62,9 @@ export function run(
     let finished = false;
     let child: ChildProcess;
     try {
-      child = spawn(command, [...args], {
+      const target = spawnable(command, args);
+      child = spawn(target.command, target.args, {
+        ...target.options,
         env: options.env ?? process.env,
         cwd: options.cwd,
         stdio: ["pipe", "pipe", "pipe"],

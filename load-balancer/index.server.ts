@@ -14,6 +14,7 @@ import { listUsageRpc, waitForReadingRpc } from "./shared/usage";
 import {
   cancelLoginRpc,
   clearLimitRpc,
+  forkAgentAccountRpc,
   listAccountsRpc,
   refreshAccountRpc,
   removeAccountRpc,
@@ -133,7 +134,7 @@ export default function contribute(server: PluginServerContext) {
       agents: view.agents,
     };
   });
-  server.handle(startLoginRpc, async ({ accountId }) => ({ id: await registry.startLogin(accountId) }));
+  server.handle(startLoginRpc, async ({ accountId, product, device }) => ({ id: await registry.startLogin(accountId, product, device) }));
   server.handle(submitLoginCodeRpc, ({ loginId, code }) => {
     registry.submitCode(loginId, code);
     return ok;
@@ -155,6 +156,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getWaitingRpc, ({ agentId }) => switcher.waitingState(agentId));
   server.handle(setWaitingContinueRpc, ({ agentId, continue: value }) => switcher.setWaitingContinue(agentId, value));
   server.handle(setAgentAccountRpc, ({ agentId, accountId }, context) => switcher.setAgentAccount(context.paseo, agentId, accountId));
+  server.handle(forkAgentAccountRpc, ({ agentId, accountId }, context) => switcher.forkAgentAccount(context.paseo, agentId, accountId));
   server.handle(clearLimitRpc, async ({ accountId }) => {
     await switcher.clearLimit(accountId);
     return ok;
@@ -168,7 +170,15 @@ export default function contribute(server: PluginServerContext) {
     label: "Claude",
     icon: "assets/claude.svg",
     input: lbInputSchema,
-    discover: (scope) => discoverAccounts(registry, scope, (baseUrl) => proxy.owns(baseUrl)),
+    discover: (scope) => discoverAccounts(registry, scope, (baseUrl) => proxy.owns(baseUrl), "claude"),
+    fetch: (input) => fetchAccountUsage(registry, input),
+  });
+  server.registerUsageSource({
+    id: "load-balancer-codex",
+    label: "Codex",
+    icon: "assets/codex.svg",
+    input: lbInputSchema,
+    discover: (scope) => discoverAccounts(registry, scope, () => false, "codex"),
     fetch: (input) => fetchAccountUsage(registry, input),
   });
   return () => {

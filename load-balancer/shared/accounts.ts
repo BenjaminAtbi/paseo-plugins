@@ -13,13 +13,20 @@ export type AccountWindow = z.infer<typeof accountWindowSchema>;
 export const readingSourceSchema = z.enum(["headers", "poll", "cli"]);
 export type ReadingSource = z.infer<typeof readingSourceSchema>;
 
+/** Which subscription an account is: a Claude plan (Claude Code) or a ChatGPT plan (Codex). */
+export const productSchema = z.enum(["claude", "codex"]);
+export type Product = z.infer<typeof productSchema>;
+export const PRODUCTS: readonly Product[] = ["claude", "codex"];
+export const PRODUCT_NAMES: Record<Product, string> = { claude: "Claude", codex: "Codex" };
+
 export const accountViewSchema = z.object({
   id: z.string(),
+  product: productSchema,
   label: z.string(),
   email: z.string().nullable(),
   plan: z.string().nullable(),
   signedIn: z.boolean(),
-  /** `main` is Claude Code's own sign-in (`~/.claude`), listed only when no home holds it. */
+  /** `main` is the CLI's own sign-in (`~/.claude` or `~/.codex`), listed only when no home holds it. */
   kind: z.enum(["managed", "main"]),
   /** The same subscription is also the CLI's own login, which Paseo's built-in source reports. */
   isCliLogin: z.boolean(),
@@ -40,9 +47,12 @@ export const loginStepSchema = z.enum(["starting", "waiting", "verifying", "done
 export const loginViewSchema = z.object({
   id: z.string(),
   accountId: z.string().nullable(),
+  product: productSchema,
   step: loginStepSchema,
-  /** Sign-in page whose code is pasted back here. */
+  /** Sign-in page: Claude's shows a code to paste back here; Codex's finishes by itself. */
   codeUrl: z.string().nullable(),
+  /** Codex's device sign-in: the one-time code to enter on the sign-in page. */
+  userCode: z.string().nullable(),
   message: z.string().nullable(),
 });
 export type LoginView = z.infer<typeof loginViewSchema>;
@@ -55,6 +65,8 @@ export const agentRouteSchema = z.object({
   pinned: z.boolean(),
   /** Still running on this account until its session reopens. */
   pendingFrom: z.string().nullable(),
+  /** The accounts this agent can use: its provider's product. */
+  product: productSchema,
 });
 export type AgentRoute = z.infer<typeof agentRouteSchema>;
 
@@ -64,7 +76,7 @@ export const listAccountsRpc = defineRpc({
   output: z.object({
     accounts: z.array(accountViewSchema),
     logins: z.array(loginViewSchema),
-    /** When the next usage read may go out; reads are spaced to stay under Anthropic's limit. */
+    /** When the next usage read may go out; reads are spaced to stay under each provider's limit. */
     nextReadAt: z.string().nullable(),
     routing: z.object({ enabled: z.boolean(), showComposerPill: z.boolean(), canReopen: z.boolean() }),
     agents: z.array(agentRouteSchema),
@@ -73,9 +85,13 @@ export const listAccountsRpc = defineRpc({
 
 const ok = z.object({ ok: z.literal(true) });
 
+/**
+ * A new sign-in for `product`, or again for `accountId`. `device`: Codex's device-code sign-in,
+ * which works from any device, instead of the browser on the host computer.
+ */
 export const startLoginRpc = defineRpc({
   name: "accounts.login.start",
-  input: z.object({ accountId: z.string().optional() }),
+  input: z.object({ accountId: z.string().optional(), product: productSchema.optional(), device: z.boolean().optional() }),
   output: z.object({ id: z.string() }),
 });
 
@@ -151,4 +167,10 @@ export const setAgentAccountRpc = defineRpc({
   name: "accounts.agent",
   input: z.object({ agentId: z.string(), accountId: z.string().nullable() }),
   output: reopenSummary,
+});
+
+export const forkAgentAccountRpc = defineRpc({
+  name: "accounts.fork",
+  input: z.object({ agentId: z.string(), accountId: z.string() }),
+  output: z.object({ agentId: z.string(), warning: z.string().optional() }),
 });

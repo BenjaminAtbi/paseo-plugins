@@ -7,13 +7,15 @@ import {
   type UsageReport,
   type UsageScope,
 } from "@getpaseo/plugin/server/usage";
+import type { Product } from "../../shared/accounts";
 import { SHORT_LABELS } from "../../shared/usage";
 import type { AccountRegistry } from "./registry";
 
-// Reports Load Balancer's own accounts to Paseo's usage system. Globally, every account except
-// the subscription Paseo's built-in source already reports (the CLI's own login). Per session,
-// only sessions sent through the header proxy: Paseo's source treats any non-Anthropic base URL
-// as a foreign API and reports nothing for them.
+// Reports Load Balancer's own accounts to Paseo's usage system, one source per product. Globally,
+// every account except the subscription Paseo's built-in source already reports (the CLI's own
+// login). Per session, only Claude sessions sent through the header proxy: Paseo's source treats
+// any non-Anthropic base URL as a foreign API and reports nothing for them. Paseo's Codex source
+// already follows a session's `CODEX_HOME`, so Codex sessions need nothing here.
 
 export const lbInputSchema = z.object({ account: z.string() });
 
@@ -32,8 +34,10 @@ export async function discoverAccounts(
   registry: AccountRegistry,
   scope: UsageScope,
   isProxied: (baseUrl: string) => boolean,
+  product: Product = "claude",
 ): Promise<UsageAccount[]> {
-  if (scope.kind === "global") return (await registry.reportable()).map(entry);
+  if (scope.kind === "global") return (await registry.reportable(product)).map(entry);
+  if (product !== "claude") return [];
   const baseUrl = scope.env.ANTHROPIC_BASE_URL;
   if (scope.provider !== "claude" || !baseUrl || !isProxied(baseUrl)) return [];
   const account = registry.forConfigDir(scope.env.CLAUDE_CONFIG_DIR);

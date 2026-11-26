@@ -2,7 +2,8 @@
 import { lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { join, sep } from "node:path";
-import { homesDir, mainClaudeDir, mainClaudeGlobalConfig } from "./paths";
+import type { Product } from "../../shared/accounts";
+import { homesDir, mainClaudeDir, mainClaudeGlobalConfig, mainCodexDir } from "./paths";
 
 /**
  * A managed account home is a real directory holding that account's own credentials and account
@@ -298,4 +299,52 @@ export async function prepareClaudeHome(home: string, force = false): Promise<vo
   });
   await syncClaudeGlobalConfig(home);
   lastSync.set(home, Date.now());
+}
+
+// --------------------------------------------------------------------------- Codex
+
+/**
+ * Per-account entries in a Codex home: the sign-in and its locks, account-scoped caches, logs, and
+ * Codex's SQLite databases. SQLite keeps its journal beside the path it opened, so a database
+ * reached through a link would get a second journal; each home keeps its own copies instead, which
+ * Codex rebuilds from the shared session files.
+ */
+const CODEX_PRIVATE = new Set([
+  "auth.json",
+  "cap_sid",
+  "models_cache.json",
+  "cache",
+  "log",
+  "logs",
+  "tmp",
+  "sqlite",
+  ".sandbox",
+  ".sandbox-bin",
+  ".sandbox-secrets",
+]);
+
+function codexPrivate(name: string): boolean {
+  return (
+    CODEX_PRIVATE.has(name) ||
+    isTemporary(name) ||
+    name.endsWith(".lock") ||
+    /\.sqlite(?:$|-)/.test(name) ||
+    /\.db(?:$|-)/.test(name)
+  );
+}
+
+/** A Codex home: its own sign-in, with sessions, config, rules, skills and history shared with `~/.codex`. */
+export async function prepareCodexHome(home: string, force = false): Promise<void> {
+  const last = lastSync.get(home);
+  if (!force && last && Date.now() - last < SYNC_TTL_MS) return;
+  await syncOverlay(home, {
+    main: mainCodexDir(),
+    shareDirs: ["sessions", "archived_sessions"],
+    isPrivate: codexPrivate,
+  });
+  lastSync.set(home, Date.now());
+}
+
+export function prepareHome(product: Product, home: string, force = false): Promise<void> {
+  return product === "codex" ? prepareCodexHome(home, force) : prepareClaudeHome(home, force);
 }
