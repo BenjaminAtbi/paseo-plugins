@@ -68,9 +68,10 @@ export async function readIdentity(home: string | null): Promise<Identity> {
   };
 }
 
-/** The CLI's own login, from its global config; null when it has none. */
-export async function mainIdentity(): Promise<string | null> {
-  const config = parseJsonObject(await readFile(mainClaudeGlobalConfig(), "utf8").catch(() => ""));
+/** The login a home's global config names (`null`: the CLI's own); null when it has none. */
+export async function configIdentity(home: string | null): Promise<string | null> {
+  const path = home ? join(home, ".claude.json") : mainClaudeGlobalConfig();
+  const config = parseJsonObject(await readFile(path, "utf8").catch(() => ""));
   const account = config?.oauthAccount as { organizationUuid?: unknown; emailAddress?: unknown } | undefined;
   const email = str(account?.emailAddress);
   return email ? identityOf(str(account?.organizationUuid), email) : null;
@@ -230,9 +231,13 @@ export class ClaudeLogin {
   private canceled = false;
   private exited = false;
 
-  /** `claude`: from `claudeCommand()`, resolved by the caller since a constructor can't wait for it. */
-  constructor(home: string, claude: ClaudeCommand) {
-    this.child = spawn(claude.command, [...claude.args, "auth", "login", "--claudeai"], { env: claudeEnv(home), stdio: ["pipe", "pipe", "pipe"] });
+  /**
+   * `claude`: from `claudeCommand()`, resolved by the caller since a constructor can't wait for it.
+   * `email` fills in the sign-in page, for signing in to an account already listed.
+   */
+  constructor(home: string, claude: ClaudeCommand, email: string | null = null) {
+    const args = [...claude.args, "auth", "login", "--claudeai", ...(email ? ["--email", email] : [])];
+    this.child = spawn(claude.command, args, { env: claudeEnv(home), stdio: ["pipe", "pipe", "pipe"] });
     this.child.stdin.on("error", () => undefined);
     this.finished = new Promise((resolve) => {
       this.child.on("error", (error) =>

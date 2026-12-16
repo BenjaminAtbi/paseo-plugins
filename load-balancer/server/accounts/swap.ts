@@ -5,6 +5,7 @@ import type { RoutingPreferences } from "../../shared/settings";
 import { SWITCH_ROW_KIND, SWITCH_ROW_VERSION, type SwitchRow } from "../../shared/timeline";
 import { sessionEnv } from "./claude";
 import { prepareClaudeHome } from "./homes";
+import { logEvent } from "../events";
 import { detectClaudeLimit, detectClaudeSignOut, turnRows, type LimitHit, type TurnEvent } from "./limits";
 import type { AccountRegistry, Account } from "./registry";
 import { Reopener } from "./reopen";
@@ -235,10 +236,12 @@ export class Switcher {
     }
     // A fresh session already runs on the routed account, so any pending switch is done.
     if (interactive) this.deferred.delete(request.agentId);
-    console.log(
-      `[Load Balancer] ${request.provider} agent ${request.agentId} → ${account.label} (${request.reason}${
+    logEvent(
+      "session_routed",
+      `${request.provider} agent ${request.agentId} → ${account.label} (${request.reason}${
         decision.skipped ? `; skipped ${decision.skipped.account.label}: ${decision.skipped.why}` : ""
       })`,
+      { agent: request.agentId, account: account.label, reason: request.reason },
     );
     const env = { ...request.env };
     for (const [key, value] of Object.entries(sessionEnv(account.home))) {
@@ -341,16 +344,21 @@ export class Switcher {
         hit.resetsAt ??
         new Date(now + (hit.kind === "budget" ? BUDGET_LIMIT_MS : WINDOW_LIMIT_MS)).toISOString();
       await this.registry.markLimited(account.id, resetsAt, hit.kind);
-      console.log(`[Load Balancer] ${account.label} hit a ${hit.kind} limit (agent ${agentId}): ${hit.message}`);
+      logEvent("limit_hit", `${account.label} hit a ${hit.kind} limit (agent ${agentId}): ${hit.message}`, {
+        agent: agentId,
+        account: account.label,
+        kind: hit.kind,
+        until: resetsAt,
+      });
     } else {
-      console.log(`[Load Balancer] ${account.label} is signed out (agent ${agentId})`);
+      logEvent("turn_signed_out", `${account.label} is signed out (agent ${agentId})`, { agent: agentId, account: account.label });
     }
 
     if (!prefs.autoSwitch) return;
     if (this.registry.runningOn(agentId)?.id !== account.id) return; // Already moved.
     const base = { from: account.label, resetsAt, continued: false, detail: null, at: new Date(now).toISOString() };
     if (!this.guard.allows(agentId, now)) {
-      console.warn(`[Load Balancer] not switching ${agentId} again: it changed accounts ${this.guard.limit} times in 10 minutes`);
+      logEvent("switching_paused", `not switching ${agentId} again: it changed accounts ${this.guard.limit} times in 10 minutes`, { agent: agentId });
       if (now - (this.noticeAt.get(agentId) ?? 0) > this.guard.windowMs) {
         this.noticeAt.set(agentId, now);
         await this.appendRow(paseo, agentId, {
@@ -369,6 +377,7 @@ export class Switcher {
         await this.registry.update((draft) => {
           draft.waiting[agentId] = { accountId: account.id, since: new Date(now).toISOString(), continue: prefs.autoContinue };
         });
+        logEvent("agent_waiting", `agent ${agentId} waits: every account is at its limit`, { agent: agentId, account: account.label, until: resetsAt });
         // The note's checkbox says whether it carries on by itself.
         await this.appendRow(paseo, agentId, { ...base, to: account.label, reason: "exhausted", outcome: "stayed" });
       }
@@ -471,7 +480,7 @@ export class Switcher {
       const outcome = closed ? "reopened" : await this.reopenAgent(paseo, agentId);
       if (outcome !== "reopened") {
         // Running again, or closed: it opens on the new account when it next starts.
-        if (outcome === "failed") console.warn(`[Load Balancer] could not move ${agentId} to ${target.label} to carry on`);
+        if (outcome === "failed") logEvent("move_failed", `could not move ${agentId} to ${target.label} to carry on`, { agent: agentId, to: target.label });
         return this.stopWaiting(agentId);
       }
     }
@@ -484,7 +493,11 @@ export class Switcher {
         agentId,
       ),
     );
-    console.log(`[Load Balancer] ${target.label} has room again; ${continued ? "carrying on" : "noted on"} agent ${agentId}`);
+    logEvent("agent_resumed", `${target.label} has room again; ${continued ? "carrying on" : "noted on"} agent ${agentId}`, {
+      agent: agentId,
+      account: target.label,
+      continued,
+    });
     if (continued) {
       await paseo.agents
         .ref(agentId)
@@ -601,7 +614,7 @@ export class Switcher {
     const before = this.registry.current().sessions[agentId];
     const result = await this.reopener.reopen(agentId);
     if (!result.ok) {
-      console.warn(`[Load Balancer] could not reopen ${agentId}: ${result.error}`);
+      logEvent("reopen_failed", `could not reopen ${agentId}: ${result.error}`, { agent: agentId });
       // Paseo asks for the new session's environment before it closes the old one, so a failed reload
       // has still recorded a session that never opened. One that ran out of time may yet open.
       if (!result.timedOut) {
@@ -655,7 +668,17 @@ export class Switcher {
     return summary;
   }
 
+  /** Adds the note to the agent's timeline; a note of a move is also logged. */
   private async appendRow(paseo: Paseo, agentId: string, row: SwitchRow): Promise<void> {
+    if (row.outcome !== "stayed") {
+      logEvent("agent_moved", `agent ${agentId}: ${row.from ?? "unknown"} → ${row.to} (${row.reason}, ${row.outcome})`, {
+        agent: agentId,
+        from: row.from,
+        to: row.to,
+        reason: row.reason,
+        outcome: row.outcome,
+      });
+    }
     try {
       await paseo.agents.ref(agentId).timeline.append({
         type: "plugin",
@@ -702,6 +725,7 @@ export class Switcher {
     await this.registry.update((draft) => {
       draft.defaultAccountId = accountId;
     });
+    logEvent("default_changed", `${account.label} is the default`, { account: account.label });
     if (!prefs) return { reopened: 0, deferred: 0, failed: 0 };
     if (!prefs.moveAgentsOnDefaultChange) {
       // The new default is for what comes next: open agents stay on the account they run on.
@@ -742,12 +766,13 @@ export class Switcher {
     const others = this.registry.current().accounts.filter((other) => other.id !== accountId && other.signedIn && !other.disabled);
     if (!enabled && others.length === 0) throw new Error(`${account.label} is the only account in use. Add or enable another one first.`);
     await this.registry.setDisabled(accountId, !enabled);
-    console.log(`[Load Balancer] ${account.label} is ${enabled ? "enabled" : "disabled"}`);
+    logEvent(enabled ? "account_enabled" : "account_disabled", `${account.label} is ${enabled ? "enabled" : "disabled"}`, { account: account.label });
     return this.reconcile(paseo, enabled ? "enabled" : "disabled");
   }
 
   async clearLimit(accountId: string): Promise<void> {
-    this.registry.require(accountId);
+    const { label } = this.registry.require(accountId);
+    logEvent("limit_cleared", `${label} was marked available`, { account: label });
     await this.registry.update((draft) => {
       const account = draft.accounts.find((entry) => entry.id === accountId);
       if (account) account.limitedUntil = account.limitKind = null;

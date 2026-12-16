@@ -288,6 +288,29 @@ async function syncClaudeGlobalConfig(home: string): Promise<void> {
   }
 }
 
+/**
+ * Puts the sign-in made in one home into another, replacing whichever was there: the credentials
+ * file, and the identity and account caches in `.claude.json`.
+ */
+export async function moveSignIn(from: string, to: string): Promise<void> {
+  const signedIn = await readJsonObject(join(from, ".claude.json"));
+  if (!signedIn?.oauthAccount || !(await exists(join(from, ".credentials.json")))) throw new Error("The new sign-in could not be read.");
+  await prepareClaudeHome(to, true);
+  const target = join(to, ".claude.json");
+  const install = async () => {
+    const entries = Object.entries((await readJsonObject(target)) ?? {}).filter(([key]) => !isAccountKey(key));
+    const account = Object.entries(signedIn).filter(([key]) => isAccountKey(key));
+    await writeJsonAtomically(target, Object.fromEntries([...entries, ...account]));
+    await rename(join(from, ".credentials.json"), join(to, ".credentials.json"));
+  };
+  // A running session holds the lock only for a moment.
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (await withClaudeConfigLock(target, install)) return;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error("Claude Code is busy with that account's settings. Try again.");
+}
+
 export async function prepareClaudeHome(home: string, force = false): Promise<void> {
   const last = lastSync.get(home);
   if (!force && last && Date.now() - last < SYNC_TTL_MS) return;

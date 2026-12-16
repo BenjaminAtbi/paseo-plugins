@@ -12,9 +12,10 @@ import {
 } from "../../shared/accounts";
 import { dataPath, readData, writeData } from "../data";
 import { mergeWindow, type HeaderReadings } from "../readings";
-import { ClaudeLogin, hasCredentials, mainCredentialsFresh, mainIdentity, readIdentity, readUsage } from "./claude";
+import { logEvent } from "../events";
+import { ClaudeLogin, configIdentity, hasCredentials, mainCredentialsFresh, readIdentity, readUsage } from "./claude";
 import { claudeCommand } from "./claude-command";
-import { prepareClaudeHome, removeHome } from "./homes";
+import { moveSignIn, prepareClaudeHome, removeHome } from "./homes";
 import { homesDir, mainClaudeDir } from "./paths";
 import { defaultAccount, limitedUntil, type Binding, type Readings } from "./routing";
 
@@ -109,6 +110,7 @@ interface Reading {
 interface LoginEntry {
   view: LoginView;
   login: ClaudeLogin;
+  /** Where the sign-in happens: a fresh home, or on macOS the account's own (see `startLogin`). */
   home: string;
   isNewHome: boolean;
   endedAt: number | null;
@@ -116,6 +118,10 @@ interface LoginEntry {
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function emailOf(identity: string): string {
+  return identity.split("|")[1] ?? "";
 }
 
 function newId(): string {
@@ -150,6 +156,8 @@ export class AccountRegistry {
   private reading = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private writes: Promise<void> = Promise.resolve();
+  /** Each account's limit when last checked, to log when one starts or lifts. */
+  private limits = new Map<string, string | null>();
   private main: { at: number; identity: string | null } = { at: 0, identity: null };
 
   /** Called after each poll that brought a reading. */
@@ -177,6 +185,7 @@ export class AccountRegistry {
       if (parsed.success) this.polled.set(id, parsed.data);
     }
     await this.syncMain(true).catch((error: unknown) => console.error("[Load Balancer] could not read Claude Code's sign-in", describe(error)));
+    for (const account of this.state.accounts) await this.holdsOwnSignIn(account);
     this.timer = setInterval(() => void this.tick(), TICK_MS);
     void this.tick();
   }
@@ -299,8 +308,16 @@ export class AccountRegistry {
    */
   private async syncMain(force = false): Promise<void> {
     if (!force && Date.now() - this.main.at < MAIN_CHECK_MS) return;
-    this.main = { at: Date.now(), identity: await mainIdentity() };
+    const before = this.main;
+    this.main = { at: Date.now(), identity: await configIdentity(null) };
     const { identity } = this.main;
+    if (before.at > 0 && before.identity !== identity) {
+      const name = (value: string | null) => (value ? emailOf(value) : null);
+      logEvent("cli_sign_in_changed", `Claude Code's own sign-in is now ${name(identity) ?? "signed out"}`, {
+        from: name(before.identity),
+        to: name(identity),
+      });
+    }
     const existing = this.state.accounts.find((account) => account.kind === "main");
     const held = identity !== null && this.state.accounts.some((account) => account.kind === "managed" && account.identity === identity);
     const wanted = identity !== null && !held && (await hasCredentials(mainClaudeDir()));
@@ -388,7 +405,23 @@ export class AccountRegistry {
     return reading.windows.some((window) => window.resetsAt !== null && Date.parse(window.resetsAt) <= now);
   }
 
+  /** Logs accounts reaching a limit or getting room again, whether a turn or a reading showed it. */
+  private noteLimits(): void {
+    const readings = this.readings();
+    for (const account of this.state.accounts) {
+      const until = limitedUntil(account, readings);
+      const before = this.limits.get(account.id);
+      this.limits.set(account.id, until);
+      if (until && !before) {
+        logEvent("limit_reached", `${account.label} is at its limit until ${until}`, { account: account.label, until });
+      } else if (!until && before) {
+        logEvent("limit_lifted", `${account.label} has room again`, { account: account.label });
+      }
+    }
+  }
+
   private async tick(): Promise<void> {
+    this.noteLimits();
     if (this.reading || Date.now() < this.nextReadAt || this.state.accounts.length === 0) return;
     this.reading = true;
     try {
@@ -410,23 +443,56 @@ export class AccountRegistry {
     }
   }
 
+  /**
+   * Whether the account's home still holds that account. A `/login` inside a session can sign the
+   * home in to another one, whose usage would then show here; the account counts as signed out
+   * until it is signed in again.
+   */
+  private async holdsOwnSignIn(account: Account): Promise<boolean> {
+    if (!account.home) return true;
+    const found = await configIdentity(account.home);
+    if (!found || emailOf(found) === emailOf(account.identity)) return true;
+    this.polled.delete(account.id);
+    this.queueWrite(this.usagePath, () => Object.fromEntries(this.polled));
+    const message = `Its sign-in was replaced by ${emailOf(found)}'s. Sign in again as ${emailOf(account.identity)}.`;
+    this.errors.set(account.id, message);
+    await this.markSignedOut(account.id, message);
+    this.onChange?.();
+    return false;
+  }
+
+  private async markSignedOut(accountId: string, reason: string): Promise<void> {
+    const account = this.require(accountId);
+    if (!account.signedIn) return;
+    logEvent("signed_out", `${account.label} is signed out: ${reason}`, { account: account.label, reason });
+    await this.patch(accountId, { signedIn: false });
+  }
+
   private async read(account: Account): Promise<void> {
     this.wanted.delete(account.id);
+    if (!(await this.holdsOwnSignIn(account))) return;
     this.nextReadAt = Date.now() + READ_SPACING_MS;
     const result = await readUsage(account.home);
     if (result.kind === "limited") {
       this.nextReadAt = Date.now() + result.retryAfterMs;
-      console.log(`[Load Balancer] usage endpoint asked to wait ${Math.round(result.retryAfterMs / 1000)} s`);
+      const seconds = Math.round(result.retryAfterMs / 1000);
+      logEvent("usage_throttled", `usage endpoint asked to wait ${seconds} s`, { account: account.label, seconds });
       return;
     }
     if (result.kind === "error") {
+      if (this.errors.get(account.id) !== result.message) {
+        logEvent("usage_read_failed", `could not read usage of ${account.label}: ${result.message}`, { account: account.label, reason: result.message });
+      }
       this.errors.set(account.id, result.message);
-      if (/sign in again/i.test(result.message)) await this.patch(account.id, { signedIn: false });
+      if (/sign in again/i.test(result.message)) await this.markSignedOut(account.id, result.message);
       return;
     }
     this.errors.delete(account.id);
     this.polled.set(account.id, { windows: result.windows, readAt: result.readAt, source: result.cached ? "cli" : "poll" });
-    if (!account.signedIn) await this.patch(account.id, { signedIn: true });
+    if (!account.signedIn) {
+      logEvent("signed_in", `${account.label} is signed in again`, { account: account.label });
+      await this.patch(account.id, { signedIn: true });
+    }
     this.queueWrite(this.usagePath, () => Object.fromEntries(this.polled));
     this.onChange?.();
   }
@@ -443,7 +509,7 @@ export class AccountRegistry {
     const account = this.require(accountId);
     const who = await readIdentity(account.home).catch(() => null);
     if (!who || who.signedIn) return false;
-    await this.patch(accountId, { signedIn: false });
+    await this.markSignedOut(accountId, "Claude Code reported the sign-in gone");
     return true;
   }
 
@@ -500,20 +566,41 @@ export class AccountRegistry {
     this.errors.delete(accountId);
     this.wanted.delete(accountId);
     this.queueWrite(this.usagePath, () => Object.fromEntries(this.polled));
+    this.limits.delete(accountId);
     if (account.home) await removeHome(account.home);
+    logEvent("account_removed", `${account.label} was removed`, { account: account.label });
     // Claude Code's own sign-in may stand for this subscription again.
     await this.syncMain(true).catch(() => undefined);
   }
 
-  /** Records a signed-in home as an account, or refuses a subscription already listed. */
+  /**
+   * Takes the sign-in made in `home`: for the listed account it was started from, for a signed-out
+   * account it turns out to belong to, or as a new account. Refused, it leaves every account as it was.
+   */
   private async adopt(home: string, accountId: string | null): Promise<Account> {
     const who = await readIdentity(home);
     if (!who.signedIn || !who.identity) throw new Error("Claude Code doesn't see a sign-in in that home.");
-    const duplicate = this.state.accounts.find(
+    const asked = accountId ? this.require(accountId) : null;
+    const signedInAs = emailOf(who.identity);
+    if (asked && signedInAs !== emailOf(asked.identity)) {
+      throw new Error(
+        `The browser signed in as ${signedInAs}, but this account is ${emailOf(asked.identity)}. Switch accounts on claude.ai, or open the sign-in link in a private window, then try again.`,
+      );
+    }
+    const holder = this.state.accounts.find(
       (entry) => entry.kind === "managed" && entry.identity === who.identity && entry.id !== accountId,
     );
-    if (duplicate) throw new Error(`That subscription is already listed as ${duplicate.label}.`);
-    if (accountId) {
+    if (holder && (asked || (holder.signedIn && (await this.holdsOwnSignIn(holder))))) {
+      throw new Error(`${signedInAs} is already listed as ${holder.label} and signed in. To add another account, switch accounts on claude.ai first.`);
+    }
+    const existing = asked ?? holder;
+    if (existing?.home) {
+      accountId = existing.id;
+      if (home !== existing.home) {
+        // The keychain entry can't be moved (see `startLogin`); signing in from the card happens in place.
+        if (process.platform === "darwin") throw new Error(`${signedInAs} is already listed as ${existing.label}. Use "Sign in again" on its card instead.`);
+        await moveSignIn(home, existing.home);
+      }
       await this.patch(accountId, { identity: who.identity, email: who.email, plan: who.plan, signedIn: true });
       this.errors.delete(accountId);
       this.wanted.add(accountId);
@@ -553,18 +640,26 @@ export class AccountRegistry {
   async startLogin(accountId?: string): Promise<string> {
     const existing = accountId ? this.require(accountId) : null;
     if (existing && !existing.home) throw new Error("This is Claude Code's own sign-in. Run `claude auth login` in a terminal.");
-    const home = existing?.home ?? (await this.newHome());
-    if (existing) await prepareClaudeHome(home, true);
+    // Signing in to a listed account happens in a fresh home too, so that finishing as someone else
+    // leaves the account's own sign-in alone. On macOS the credentials sit in a keychain entry named
+    // after the home and can't be moved, so there it happens in place.
+    const inPlace = process.platform === "darwin" ? existing?.home : null;
+    const home = inPlace ?? (await this.newHome());
+    if (inPlace) await prepareClaudeHome(home, true);
     const id = randomBytes(8).toString("hex");
-    const login = new ClaudeLogin(home, await claudeCommand());
+    const login = new ClaudeLogin(home, await claudeCommand(), existing?.email);
     const entry: LoginEntry = {
       view: { id, accountId: existing?.id ?? null, step: "starting", codeUrl: null, message: null },
       login,
       home,
-      isNewHome: !existing,
+      isNewHome: !inPlace,
       endedAt: null,
     };
     this.logins.set(id, entry);
+    logEvent("sign_in_started", existing ? `signing in again to ${existing.label}` : "signing in to a new account", {
+      login: id,
+      account: existing?.label,
+    });
     void login.finished.then(async (result) => {
       if (!result.ok) return this.endLogin(entry, "failed", result.message);
       entry.view = { ...entry.view, step: "verifying", message: null };
@@ -574,6 +669,9 @@ export class AccountRegistry {
         await this.endLogin(entry, "done", null);
       } catch (error) {
         await this.endLogin(entry, "failed", describe(error));
+        // Signed in in place as someone else: the account no longer holds its own sign-in.
+        const account = this.state.accounts.find((other) => other.home === home);
+        if (account) await this.holdsOwnSignIn(account);
       }
     });
     return id;
@@ -583,7 +681,14 @@ export class AccountRegistry {
     entry.endedAt = Date.now();
     if (step === "failed" && /canceled/i.test(message ?? "")) step = "canceled";
     entry.view = { ...entry.view, step, message };
-    if (step !== "done" && entry.isNewHome) await removeHome(entry.home);
+    const account = this.state.accounts.find((other) => other.id === entry.view.accountId);
+    logEvent(
+      step === "done" ? "signed_in" : `sign_in_${step}`,
+      step === "done" ? `signed in to ${account?.label}` : `sign-in ${step}${account ? ` for ${account.label}` : ""}: ${message}`,
+      { login: entry.view.id, account: account?.label, reason: message },
+    );
+    // Kept only if it became an account's home.
+    if (entry.isNewHome && !this.state.accounts.some((other) => other.home === entry.home)) await removeHome(entry.home);
   }
 
   loginView(loginId: string): LoginEntry {

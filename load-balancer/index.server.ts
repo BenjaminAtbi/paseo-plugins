@@ -1,5 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { installMod, forgetAgent, withMod } from "./server/claude-mod";
+import { logEvent } from "./server/events";
 import { Changes } from "./server/changes";
 import { listUsage } from "./server/list";
 import { ModHandoff } from "./server/mod-handoff";
@@ -37,7 +38,7 @@ export default function contribute(server: PluginServerContext) {
   const routing = server.registerSettings(routingSettings);
   // Header readings are matched to accounts by organization.
   let registry: AccountRegistry;
-  const readings = new HeaderReadings(async () => registry.identities());
+  const readings = new HeaderReadings(() => registry.identities());
   registry = new AccountRegistry(readings);
   const switcher = new Switcher(registry, async () => {
     const state = await routing.read();
@@ -61,6 +62,7 @@ export default function contribute(server: PluginServerContext) {
     await installMod().catch((error: unknown) => console.error("[Load Balancer] could not write the Claude Code mod", describe(error)));
     handoff.start();
     await registry.start();
+    logEvent("started", "Load Balancer started");
     switcher.start();
     if (await proxyEnabled()) await proxy.start();
   })().catch((error: unknown) => console.error("[Load Balancer] startup failed", describe(error)));
@@ -172,6 +174,7 @@ export default function contribute(server: PluginServerContext) {
     fetch: (input) => fetchAccountUsage(registry, input),
   });
   return () => {
+    logEvent("stopped", "Load Balancer stopped");
     readings.flush();
     handoff.stop();
     changes.stop();

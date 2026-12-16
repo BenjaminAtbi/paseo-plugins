@@ -386,11 +386,14 @@ function AccountCard({
 function SignInModal({
   theme,
   accountId,
+  email,
   logins,
   onClose,
 }: {
   theme: PluginTheme;
   accountId?: string;
+  /** The listed account to sign in as; unset when adding one. */
+  email?: string | null;
   logins: LoginView[];
   onClose(): void;
 }) {
@@ -474,8 +477,8 @@ function SignInModal({
     body = (
       <View style={{ gap: 14 }}>
         <Text style={text}>
-          1. A Claude sign-in page has opened in a browser on the host computer. Sign in there with the account to add and it
-          finishes by itself.
+          1. A Claude sign-in page has opened in a browser on the host computer. Sign in there {email ? `as ${email}` : "with the account to add"} and it
+          finishes by itself. If the browser is already signed in to another account, switch accounts first.
         </Text>
         <Text style={text}>2. Or open the link below on any device, sign in, and paste the code it shows.</Text>
         <Row>
@@ -807,7 +810,7 @@ export function AccountsScreen({ theme, layout }: PluginSurfaceProps) {
       </View>
 
       {dialog?.kind === "sign-in" ? (
-        <SignInModal theme={theme} accountId={dialog.accountId} logins={data?.logins ?? []} onClose={() => setDialog(null)} />
+        <SignInModal theme={theme} accountId={dialog.accountId} email={data?.accounts.find((account) => account.id === dialog.accountId)?.email} logins={data?.logins ?? []} onClose={() => setDialog(null)} />
       ) : null}
       {dialog?.kind === "rename" ? <RenameModal theme={theme} account={dialog.account} onClose={() => setDialog(null)} /> : null}
       {dialog?.kind === "remove" ? <RemoveModal theme={theme} account={dialog.account} onClose={() => setDialog(null)} /> : null}

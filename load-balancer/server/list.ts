@@ -51,6 +51,10 @@ export async function listUsage(
   const rows: Row[] = [];
   const seen = new Map<string, number>();
   for (const provider of providers) {
+    // Paseo reports Claude Code's own sign-in without an email until it has looked the account up
+    // (just after a sign-in) or while its token is expired. That sign-in is already among Load
+    // Balancer's accounts, so the unnamed row would only repeat one of them.
+    if (provider.displayName === "Claude" && ownAccounts.length > 0) continue;
     // One subscription can be reported twice, by Paseo's own source and by another plugin's, under
     // the same "<Source> (<email>)" name. Keep the first that has a reading.
     const earlier = seen.get(provider.displayName);

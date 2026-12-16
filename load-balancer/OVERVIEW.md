@@ -37,6 +37,15 @@ weekly windows such as Fable ("fb" in the sidebar). The sidebar widget shows one
 account, its meters coloured by how much is used (green below 70%, amber from 70%, red above
 90%); the switch at the end of each window's line on a card chooses whether it shows there.
 
+Signing in again to a listed account replaces its sign-in only if the browser signed in as that same
+account. If an account's home ends up holding another account's sign-in (a `/login` inside a
+session, say), the account shows as signed out and says whose sign-in it found.
+
+Event log: sign-ins, sign-outs, limits reached and lifted, agents moved, waiting or carried on, and
+failed usage reads are appended to `$PASEO_HOME/load-balancer/events.jsonl`, one JSON object per
+line with the time, event name, message and account or agent. At 2 MB it rolls over to
+`events.1.jsonl`. It never holds tokens or sign-in codes.
+
 Claude Code mod: every Claude session Paseo opens loads a small Claude Code mod that Load Balancer
 writes to its data folder (`claude-mod`) and names in `CLAUDE_CODE_PLUGIN_DIRS`. After each model
 response's headers arrive, the mod writes the session and weekly usage headers to a file per agent

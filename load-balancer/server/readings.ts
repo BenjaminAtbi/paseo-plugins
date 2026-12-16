@@ -6,7 +6,6 @@ import { dataPath, readData, writeData } from "./data";
 
 const PREFIX = "anthropic-ratelimit-unified";
 const HEADER_WINDOWS = { "5h": "five_hour", "7d": "weekly" } as const;
-const ACCOUNTS_MS = 30_000;
 const SAVE_MS = 5_000;
 /** Polled and header resets for one window can differ by rounding. */
 const SAME_RESET_MS = 60_000;
@@ -64,10 +63,9 @@ export function mergeWindow(polled: Polled, header: HeaderWindow | undefined, no
 export class HeaderReadings {
   private readonly path = dataPath("readings.json");
   private byEmail: Record<string, Windows> = {};
-  private identities: { at: number; value: string[] } | null = null;
 
   /** `listIdentities` gives every known `<orgUuid>|<email>`, to tell whose response a header is on. */
-  constructor(private readonly listIdentities: () => Promise<string[]>) {}
+  constructor(private readonly listIdentities: () => string[]) {}
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   /** Called after each reading is kept. */
   onChange: (() => void) | null = null;
@@ -78,15 +76,16 @@ export class HeaderReadings {
   }
 
   /**
-   * Takes the usage headers of one model response. `email` names whose response it was when the
-   * caller knows (the Claude Code mod's hand-off does); otherwise the organization header decides.
+   * Takes the usage headers of one model response. The organization header says whose it was;
+   * `email`, the account the session was opened on, stands in where that can't tell. The header goes
+   * first because a home can be signed in to another account while a session runs on it.
    */
   record(headers: IncomingHttpHeaders, options: { now?: Date; email?: string | null } = {}): void {
     const windows = parseHeaders(headers, options.now);
     if (Object.keys(windows).length === 0) return;
-    if (options.email) return this.store(options.email.toLowerCase(), windows);
     const org = single(headers["anthropic-organization-id"]);
-    if (org) void this.attribute(org, windows).catch(() => undefined);
+    const email = (org ? emailForOrg(this.listIdentities(), org) : null) ?? options.email?.toLowerCase();
+    if (email) this.store(email, windows);
   }
 
   windowsFor(email: string): Windows | undefined {
@@ -100,11 +99,6 @@ export class HeaderReadings {
     void writeData(this.path, this.byEmail).catch(() => undefined);
   }
 
-  private async attribute(org: string, windows: Windows): Promise<void> {
-    const email = emailForOrg(await this.knownIdentities(), org);
-    if (email) this.store(email, windows);
-  }
-
   /** Keeps each window's newest reading: hand-offs and proxied responses can arrive out of order. */
   private store(email: string, windows: Windows): void {
     const kept = { ...this.byEmail[email] };
@@ -116,12 +110,5 @@ export class HeaderReadings {
     this.byEmail[email] = kept;
     this.saveTimer ??= setTimeout(() => this.flush(), SAVE_MS);
     this.onChange?.();
-  }
-
-  private async knownIdentities(): Promise<string[]> {
-    if (this.identities && Date.now() - this.identities.at < ACCOUNTS_MS) return this.identities.value;
-    const value = await this.listIdentities();
-    this.identities = { at: Date.now(), value };
-    return value;
   }
 }
